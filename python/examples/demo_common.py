@@ -135,24 +135,38 @@ def encode_rgbe(rgb):
 
 
 def write_radiance_hdr(path, rgb):
-    """Write an (H, W, 3) linear float array as an uncompressed Radiance .hdr.
+    """Write an (H, W, 3) linear float array as a Radiance .hdr.
 
     Four demos build their own equirect sky -- each a hand-tuned look, so the
     pixels stay where they are -- and then all four end the same way: encode to
-    RGBE, dodge the RLE signature, write the two-line header. That tail is what
-    lives here. Returns `path`, to hand straight to RGBELoader.
+    RGBE and write the Radiance header and scanlines. Widths accepted by the
+    modern Radiance scanline format use its channel packets; stb_image assumes
+    that format for every image 8..32767 pixels wide and its flat-data fallback
+    leaves alternate rows black. Narrower or exceptionally wide images use the
+    legacy flat layout that stb_image selects unconditionally. Returns `path`,
+    to hand straight to RGBELoader.
     """
     rgbe = encode_rgbe(rgb)
-    # An RGBE row starting (2, 2, <128) reads as "adaptive RLE" to a .hdr
-    # reader; nudge the one pixel that could fake that signature, so stb takes
-    # the scanlines uncompressed.
-    if rgbe[0, 0, 0] == 2 and rgbe[0, 0, 1] == 2 and rgbe[0, 0, 2] < 128:
-        rgbe[0, 0, 0] = 3
     h, w = rgbe.shape[:2]
     with open(path, "wb") as f:
         f.write(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n")
         f.write(b"-Y %d +X %d\n" % (h, w))
-        f.write(rgbe.tobytes())
+        if 8 <= w < 32768:
+            # New-style Radiance scanlines: a four-byte width marker followed
+            # by R, G, B and E as independent packets. Literal packets alone
+            # are valid here and keep this writer small and deterministic; the
+            # overhead is under one percent with 128-byte packets.
+            for row in rgbe:
+                scanline = bytearray((2, 2, w >> 8, w & 0xFF))
+                for channel in range(4):
+                    values = row[:, channel]
+                    for start in range(0, w, 128):
+                        packet = values[start:start + 128]
+                        scanline.append(len(packet))
+                        scanline.extend(packet.tobytes())
+                f.write(scanline)
+        else:
+            f.write(rgbe.tobytes())
     return path
 
 

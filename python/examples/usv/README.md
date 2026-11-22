@@ -82,6 +82,10 @@ python usv_radar_sonar.py --shot 12 --out rs.png     # headless: the frame, both
                                                      # lets the terrain stream in round the start (~30 s)
 ```
 
+The interactive viewer keeps the expensive 3D pass near 0.65 megapixels by default and
+temporally upscales it to the requested window size. Use `--render-scale 1` for native
+resolution, or a smaller value down to `0.25` when frame rate matters more than detail.
+
 The Mariner runs a loop round the harbour basin south of Alesund town on the 14 m depth
 contour, on the real terrain (`geodata/aalesund`: Kartverket heights, OpenStreetMap buildings,
 quays and moored boats, synthetic bathymetry by distance to shore). She carries two sensors,

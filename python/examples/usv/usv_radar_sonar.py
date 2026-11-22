@@ -33,8 +33,10 @@ fetch: the one tp.Weather the ocean, the radar's sea state and the sonar's
 surface roughness are derived from), --rain (a squall over the basin;
 --rain-rate 30 mm/h at its centre, --rain-radius 300 m), --array (a 4 ft open
 array instead of the Mariner's radome),
---start <metres along the loop>, --size 1600x900, and for a --shot only
---eye x,y,z --target x,y,z (a fixed camera in place of the chase).
+--start <metres along the loop>, --size 1600x900, --render-scale 0.25..1.0
+(interactive default: automatic, near a 0.65 Mpix 3D pass while the window and
+UI stay at --size resolution), and for a --shot only --eye x,y,z --target x,y,z
+(a fixed camera in place of the chase).
 
 Under --rain the camera sees the shower the radar sees: an overcast sky and a
 dimmer sun, each rain cell as a column of medium from the sea to the cloud
@@ -84,6 +86,13 @@ SHOT_T = cli_arg("--shot", 0.0, float) if "--shot" in sys.argv else 0.0
 HEADLESS = SHOT_T > 0.0
 OUT = cli_arg("--out", "usv_radar_sonar.png", str)
 W, H = parse_size(cli_arg("--size", "1600x900", str))
+# This scene traces a large harbour and two sensors every frame. At native
+# 1600x900 the 3D pass takes ~55 ms on an RTX 4070 Laptop before the radar and
+# sonar are added, which looks like a frozen window. Keep roughly the measured
+# 0.65 Mpix operating point by default; the temporal resolve returns it to the
+# requested window size, and --render-scale 1 restores native rendering.
+AUTO_RENDER_SCALE = 1.0 if HEADLESS else min(1.0, math.sqrt(650000.0 / max(1, W * H)))
+RENDER_SCALE = cli_arg("--render-scale", AUTO_RENDER_SCALE, float)
 WIND = cli_arg("--wind", 9.6, float)
 RAIN = "--rain" in sys.argv
 # A shower one can see: at 16 mm/h and 150 m a line of sight through the middle keeps 58% of its
@@ -91,6 +100,7 @@ RAIN = "--rain" in sys.argv
 RAIN_RATE = cli_arg("--rain-rate", 30.0, float)       # mm/h at the shower's centre
 RAIN_RADIUS = cli_arg("--rain-radius", 300.0, float)  # m, the sigma of its Gaussian profile
 OPEN_ARRAY = "--array" in sys.argv
+SKIP_SENSORS = os.environ.get("THREEPP_SKIP_SENSORS", "0") == "1"
 START_S = cli_arg("--start", 760.0, float)
 CONTOUR_DEPTH = 14.0          # m: the loop's depth contour
 SPEED = 4.0                   # m/s on the autopilot (about 8 kn)
@@ -110,9 +120,30 @@ ID_PROPS, ID_BUILDINGS, ID_BRIDGES = 61000, 61001, 61002
 canvas = tp.Canvas("threepp - radar and sonar on the Mariner, Alesund", width=W, height=H, vsync=False,
                    headless=HEADLESS)
 renderer = tp.VulkanRenderer(canvas)
+renderer.render_scale = RENDER_SCALE
 renderer.tone_mapping = tp.ToneMapping.ACESFilmic
 renderer.tone_mapping_exposure = 0.7
 renderer.set_sensor_only_surfaces(False)
+print(f"renderer: {W}x{H}, internal scale {renderer.render_scale:.2f} "
+      f"({round(W * renderer.render_scale)}x{round(H * renderer.render_scale)}); "
+      "use --render-scale 1 for native resolution")
+
+# Useful on drivers where the temporal/post-processing chain needs to be ruled
+# out while diagnosing an otherwise healthy sensor render.  Kept behind an
+# environment flag so the example's normal quality settings stay unchanged.
+if os.environ.get("THREEPP_DISABLE_POST", "0") == "1":
+    renderer.auto_exposure = False
+    renderer.bloom_intensity = 0.0
+    renderer.sharpen_strength = 0.0
+    renderer.motion_blur = 0.0
+    renderer.denoise = False
+    renderer.set_view_taa(0, False)
+    print("renderer: temporal denoise, TAA, bloom, sharpening and motion blur disabled")
+
+_lighting_view = os.environ.get("THREEPP_LIGHTING_VIEW")
+if _lighting_view:
+    renderer.lighting_view = _lighting_view
+    print(f"renderer: lighting debug view '{_lighting_view}'")
 ui = tp.ImguiContext(canvas, renderer) if (tp.HAS_IMGUI and not HEADLESS) else None
 
 SUN_DIR = np.array([-0.45, 0.30, -0.84])      # a low afternoon sun in the south-west, over the basin
@@ -935,7 +966,7 @@ def draw_ui():
         tp.imgui.text(f"noise floor {f.noise_level_db:.0f} dB re 1 uPa")
     tp.imgui.separator()
     tp.imgui.text("P autopilot  N north-up  L labels  1-4 range")
-    tp.imgui.text(f"{tp.imgui.get_framerate():.0f} fps")
+    tp.imgui.text(f"{tp.imgui.get_framerate():.0f} fps   render scale {renderer.render_scale:.2f}")
     tp.imgui.end()
 
 
@@ -1135,7 +1166,8 @@ else:
         follow_camera()
         renderer.render(scene, camera)
         sim["rendered"] = True
-        sense()
+        if not SKIP_SENSORS:
+            sense()
         if ui is not None:
             ui.render(draw_ui)
 
