@@ -186,6 +186,7 @@ namespace threepp::webgpu {
         std::array<Readback, 4> readbacks;
         std::array<std::uint64_t, 6> readbackOffsets{};
         std::uint64_t readbackBytes = 0;
+        SensorData sensor;
         std::uint64_t lastUsed = 0;
         std::size_t nextReadback = 0;
     };
@@ -337,6 +338,15 @@ namespace threepp::webgpu {
             cascade.displacement = buffer(*context_, "threepp ocean disabled displacement", 16u,
                                           wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
         }
+        std::uint64_t sensorBytes = 0;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            state->sensor.offsets[i] = static_cast<std::uint32_t>(sensorBytes / 8u);
+            if ((state->mask & (1u << i)) != 0u) {
+                sensorBytes += std::uint64_t(state->cascades[i].size) * state->cascades[i].size * 8u;
+            }
+        }
+        state->sensor.heights = buffer(*context_, "threepp packed sensor ocean heights", sensorBytes,
+                                       wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
         state->displaceUniforms = buffer(*context_, "threepp ocean displacement uniforms", sizeof(DisplaceUniforms),
                                          wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
         std::uint64_t offset = 0;
@@ -472,6 +482,13 @@ namespace threepp::webgpu {
             }
             pass.End();
 
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                if ((state->mask & (1u << i)) == 0u) continue;
+                const auto bytes = std::uint64_t(state->cascades[i].size) * state->cascades[i].size * 8u;
+                encoder.CopyBufferToBuffer(state->cascades[i].height, 0, state->sensor.heights,
+                                           std::uint64_t(state->sensor.offsets[i]) * 8u, bytes);
+            }
+
             DisplaceUniforms displacement{};
             const auto geometry = state->mesh->geometry();
             const auto* position = geometry ? geometry->getAttribute("position") : nullptr;
@@ -503,6 +520,13 @@ namespace threepp::webgpu {
             displacement.hull0 = {hull.centerX, hull.centerZ, hull.halfLength, hull.halfBeam};
             displacement.hull1 = {hull.sinYaw, hull.cosYaw, hull.centerY, hull.sternBeam};
             displacement.hull2 = {hull.pitch, hull.roll, mesh.hullContactOn() ? 1.f : 0.f, 0.f};
+            state->sensor.counts = {state->cascades[0].size, state->cascades[1].size,
+                                    state->cascades[2].size, state->mask};
+            state->sensor.tiles = {mesh.params.tileSize0, mesh.params.tileSize1, mesh.params.tileSize2,
+                                   mesh.params.waveScale};
+            state->sensor.extent = displacement.extent;
+            state->sensor.shape = {mesh.matrixWorld ? mesh.matrixWorld->elements[13] : mesh.position.y,
+                                   finest, 1.f, 0.f};
             context_->queue.WriteBuffer(state->displaceUniforms, 0, &displacement, sizeof(displacement));
             if (state->displaceGroup && vertexCount > 0) {
                 passDescriptor.label = "threepp ocean vertex displacement";
@@ -589,6 +613,13 @@ namespace threepp::webgpu {
         std::size_t count = 0;
         for (const auto& [_, state]: states_) count += std::popcount(state->mask);
         return count;
+    }
+
+    bool Oceans::sensorData(unsigned objectId, SensorData& target) const {
+        const auto found = states_.find(objectId);
+        if (found == states_.end() || !found->second || found->second->sensor.shape[2] < 0.5f) return false;
+        target = found->second->sensor;
+        return true;
     }
 
 }// namespace threepp::webgpu

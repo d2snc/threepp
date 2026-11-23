@@ -80,8 +80,8 @@ size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canv
 
 Not drawn yet: render targets, lines, points, skinned meshes, cube-map environments and per-material
 `envMap` (the scene environment is used), clipping planes, wake/ripple fields and the Vulkan ocean's
-shore-refraction/foam extensions. The browser sensor BVH is live; procedural FFT-ocean ray hits are
-the next sensor-parity step.
+shore-refraction/foam extensions. Radar and sonar compare their BVH hit with a procedural intersection
+of the same packed FFT height fields, so the placeholder water mesh never enters the sensor BLAS.
 
 ## Device loss
 

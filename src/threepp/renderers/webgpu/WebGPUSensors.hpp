@@ -26,10 +26,13 @@
 
 namespace threepp {
     class BufferGeometry;
+    class DisplacedMesh;
     class Object3D;
 }// namespace threepp
 
 namespace threepp::webgpu {
+
+    class Oceans;
 
     class Sensors {
 
@@ -43,7 +46,7 @@ namespace threepp::webgpu {
         Sensors(const Sensors&) = delete;
         Sensors& operator=(const Sensors&) = delete;
 
-        void create(Context& context, Pipelines& pipelines);
+        void create(Context& context, Pipelines& pipelines, Oceans& oceans);
         // Drops every GPU object (device loss or re-initialisation). Scans in
         // flight complete as misses.
         void reset();
@@ -107,6 +110,16 @@ namespace threepp::webgpu {
         static_assert(sizeof(GpuRay) == 32);
         static_assert(sizeof(GpuHit) == 48);
 
+        struct alignas(16) GpuOcean {
+            std::array<std::uint32_t, 4> counts{};
+            std::array<std::uint32_t, 4> offsets{};
+            std::array<float, 4> tiles{};
+            std::array<float, 4> extent{};
+            std::array<float, 4> shape{};
+            std::array<std::int32_t, 4> ids{-1, 0, 0, 0};
+        };
+        static_assert(sizeof(GpuOcean) == 96);
+
         // One storage buffer of 48-byte records (BvhNode or BvhTriangle).
         struct Arena {
             wgpu::Buffer buffer;
@@ -134,6 +147,7 @@ namespace threepp::webgpu {
 
         Context* context_ = nullptr;
         Pipelines* pipelines_ = nullptr;
+        Oceans* oceans_ = nullptr;
         std::unordered_map<unsigned, SensorGeometry> geometries_;
         Arena nodes_;
         Arena triangles_;
@@ -145,6 +159,9 @@ namespace threepp::webgpu {
         std::uint32_t instanceRefCount_ = 0;
         std::uint32_t instanceCount_ = 0;
         bool sceneReady_ = false;
+        DisplacedMesh* ocean_ = nullptr;
+        wgpu::Buffer oceanInfoBuffer_;
+        wgpu::Buffer oceanDummyBuffer_;
         std::unordered_map<unsigned, std::uint32_t> instanceIds_;// keyed by Object3D::id
         std::array<ScanSlot, 4> slots_{};
         std::uint32_t nextScan_ = 0;

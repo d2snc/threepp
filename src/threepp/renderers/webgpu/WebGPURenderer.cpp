@@ -244,7 +244,7 @@ namespace threepp {
             resources.create(context, pipelines);
             environment.create(context, pipelines, resources);
             oceans.create(context);
-            sensors.create(context, pipelines);
+            sensors.create(context, pipelines, oceans);
             shadows.create(context);
             rainRenderer.create(context, pipelines);
             frame.create(context, pipelines, resources, environment, shadows, oceans);

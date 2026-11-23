@@ -9,7 +9,10 @@
 #include "threepp/cameras/PerspectiveCamera.hpp"
 #include "threepp/canvas/Canvas.hpp"
 #include "threepp/geometries/BoxGeometry.hpp"
+#include "threepp/geometries/PlaneGeometry.hpp"
 #include "threepp/materials/MeshBasicMaterial.hpp"
+#include "threepp/math/MathUtils.hpp"
+#include "threepp/objects/DisplacedMesh.hpp"
 #include "threepp/objects/InstancedMesh.hpp"
 #include "threepp/objects/Mesh.hpp"
 #include "threepp/renderers/WebGPURenderer.hpp"
@@ -56,15 +59,33 @@ int main() {
     scene.add(back);
     scene.add(unlabelled);
     scene.add(instances);
+    auto oceanGeometry = PlaneGeometry::create(8, 8, 2, 2);
+    oceanGeometry->rotateX(-math::PI / 2.f);
+    auto ocean = DisplacedMesh::create(oceanGeometry, material);
+    ocean->position.y = -2.f;
+    ocean->gridWidth = ocean->gridDepth = 3;
+    ocean->warp.halfRange = 4.f;
+    ocean->params.tileSize0 = 8.f;
+    ocean->params.tileSize1 = ocean->params.tileSize2 = 0.f;
+    ocean->params.textureSize0 = 8;
+    ocean->externalCascades[0].dim = 8;
+    ocean->externalCascades[0].height.assign(8u * 8u * 2u, 0.f);
+    ocean->externalCascades[0].disp.assign(8u * 8u * 2u, 0.f);
+    for (std::size_t i = 0; i < ocean->externalCascades[0].height.size(); i += 2u) {
+        // Raw IFFT fields divide by tile size: 4 / 8 = a +0.5 m surface.
+        ocean->externalCascades[0].height[i] = 4.f;
+    }
+    scene.add(ocean);
     renderer.setObjectInstanceId(*front, 7);
     renderer.setObjectInstanceId(*back, 8);
     renderer.setObjectInstanceId(*instances, 9);
+    renderer.setObjectInstanceId(*ocean, 42);
 
     const float diagonal = 9.5f * std::sqrt(1.25f);
     LidarParams params;
     params.maxRange = 100.f;
     const std::vector<LidarBeam> beams{beam(0, 0, -1), beam(5, 0, -10), beam(-5, 0, -10), beam(0, 5, -10),
-                                       beam(1, 0, 0)};
+                                       beam(1, 0, 0), beam(0, -1, 0)};
 
     Report report;
     int frame = 0;
@@ -113,6 +134,8 @@ int main() {
                 report.check(hits[3].hitInstanceId == 0 && near(hits[3].distance, diagonal),
                              "an unlabelled object reports id 0: " + describe(hits[3]));
                 report.check(hits[4].hitInstanceId == -1 && hits[4].returnNo == 0, "a miss reports -1: " + describe(hits[4]));
+                report.check(hits[5].hitInstanceId == 42 && near(hits[5].distance, 1.5f) && hits[5].normal.y > 0.99f,
+                             "the procedural FFT ocean, not its flat placeholder mesh: " + describe(hits[5]));
             }
             // Blocking form, with a range that stops short of the front box.
             LidarParams shortRange;

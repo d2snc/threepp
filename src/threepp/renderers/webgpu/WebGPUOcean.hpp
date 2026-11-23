@@ -7,6 +7,7 @@
 #include "WebGPUContext.hpp"
 #include "WebGPUResources.hpp"
 
+#include <array>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -19,6 +20,15 @@ namespace threepp::webgpu {
 
     class Oceans {
     public:
+        struct SensorData {
+            wgpu::Buffer heights;
+            std::array<std::uint32_t, 4> counts{};// cascade dimensions, active mask
+            std::array<std::uint32_t, 4> offsets{};// vec2 offsets in the packed height buffer
+            std::array<float, 4> tiles{};         // tile sizes, wave scale
+            std::array<float, 4> extent{};        // half x/z, centre x/z
+            std::array<float, 4> shape{};         // base y, normal step, active, reserved
+        };
+
         void create(Context& context);
         void reset();
         void beginFrame(std::uint64_t frame);
@@ -30,6 +40,7 @@ namespace threepp::webgpu {
         [[nodiscard]] std::size_t oceanCount() const { return states_.size(); }
         [[nodiscard]] std::size_t cascadeCount() const;
         [[nodiscard]] std::size_t readbacksCompleted() const { return readbacksCompleted_; }
+        [[nodiscard]] bool sensorData(unsigned objectId, SensorData& target) const;
 
     private:
         struct State;

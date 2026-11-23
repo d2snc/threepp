@@ -34,6 +34,14 @@ struct Hit {
     returnNo: i32, returnKind: i32, pad0: u32, pad1: u32,
 };
 struct ScanInfo { rayCount: u32, pad0: u32, pad1: u32, pad2: u32 };
+struct OceanInfo {
+    counts: vec4u, // cascade dimensions, active mask
+    offsets: vec4u, // vec2 offsets in the packed height field
+    tiles: vec4f,  // three tile sizes, wave scale
+    extent: vec4f, // half x/z, centre x/z
+    shape: vec4f,  // base y, normal step, active, reserved
+    ids: vec4i,    // stable instance id in x
+};
 
 @group(0) @binding(0) var<storage, read> tlasNodes: array<Node>;
 @group(0) @binding(1) var<storage, read> instanceRefs: array<u32>;
@@ -43,6 +51,106 @@ struct ScanInfo { rayCount: u32, pad0: u32, pad1: u32, pad2: u32 };
 @group(0) @binding(5) var<storage, read> rays: array<Ray>;
 @group(0) @binding(6) var<storage, read_write> hits: array<Hit>;
 @group(0) @binding(7) var<uniform> scan: ScanInfo;
+@group(0) @binding(8) var<uniform> ocean: OceanInfo;
+@group(0) @binding(9) var<storage, read> oceanHeights: array<vec2f>;
+
+fn wrapOceanIndex(value: i32, n: u32) -> u32 {
+    let m = value % i32(n);
+    return u32(select(m + i32(n), m, m >= 0));
+}
+
+fn oceanSplineWeights(t: f32) -> vec4f {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4f((-t3 + 3.0 * t2 - 3.0 * t + 1.0) / 6.0,
+                 (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+                 (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+                 t3 / 6.0);
+}
+
+fn oceanBilinear(offset: u32, n: u32, uv: vec2f) -> f32 {
+    let p = fract(uv) * f32(n) - vec2f(0.5);
+    let base = vec2i(floor(p));
+    let f = fract(p);
+    let x0 = wrapOceanIndex(base.x, n);
+    let y0 = wrapOceanIndex(base.y, n);
+    let x1 = (x0 + 1u) & (n - 1u);
+    let y1 = (y0 + 1u) & (n - 1u);
+    let a = oceanHeights[offset + y0 * n + x0].x;
+    let b = oceanHeights[offset + y0 * n + x1].x;
+    let c = oceanHeights[offset + y1 * n + x0].x;
+    let d = oceanHeights[offset + y1 * n + x1].x;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+fn oceanBicubic(offset: u32, n: u32, uv: vec2f) -> f32 {
+    let p = fract(uv) * f32(n) - vec2f(0.5);
+    let base = vec2i(floor(p));
+    let wx = oceanSplineWeights(fract(p.x));
+    let wy = oceanSplineWeights(fract(p.y));
+    var result = 0.0;
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let index = wrapOceanIndex(base.x + x - 1, n) + wrapOceanIndex(base.y + y - 1, n) * n;
+            result += oceanHeights[offset + index].x * wx[x] * wy[y];
+        }
+    }
+    return result;
+}
+
+fn oceanHeightAt(p: vec2f) -> f32 {
+    var height = 0.0;
+    if ((ocean.counts.w & 1u) != 0u) {
+        height += oceanBicubic(ocean.offsets.x, ocean.counts.x, p / ocean.tiles.x) / ocean.tiles.x;
+    }
+    if ((ocean.counts.w & 2u) != 0u) {
+        let q = vec2f(0.894427191 * p.x - 0.447213595 * p.y,
+                      0.447213595 * p.x + 0.894427191 * p.y) / ocean.tiles.y;
+        height += oceanBicubic(ocean.offsets.y, ocean.counts.y, q) / ocean.tiles.y;
+    }
+    if ((ocean.counts.w & 4u) != 0u) {
+        height += oceanBilinear(ocean.offsets.z, ocean.counts.z, p / ocean.tiles.z) / ocean.tiles.z;
+    }
+    return ocean.shape.x + height * ocean.tiles.w;
+}
+
+fn insideOcean(p: vec2f) -> bool {
+    let delta = abs(p - ocean.extent.zw);
+    return delta.x <= ocean.extent.x && delta.y <= ocean.extent.y;
+}
+
+// The mean plane supplies an excellent first estimate; Newton refinement
+// then follows the exact three FFT fields. This is bounded work per ray and
+// avoids constructing/refitting a multi-million-triangle water BLAS.
+fn oceanHit(ray: Ray, maximum: f32) -> vec4f {
+    if (ocean.shape.z < 0.5 || ocean.counts.w == 0u || abs(ray.direction.y) < 1e-5) {
+        return vec4f(-1.0);
+    }
+    var t = (ocean.shape.x - ray.origin.y) / ray.direction.y;
+    if (t < ray.minDistance || t > maximum) { return vec4f(-1.0); }
+    let epsilon = max(ocean.shape.y, 0.05);
+    var gradient = vec2f(0.0);
+    var residual = 1e30;
+    for (var iteration = 0u; iteration < 8u; iteration++) {
+        let point = ray.origin + t * ray.direction;
+        if (!insideOcean(point.xz)) { return vec4f(-1.0); }
+        let centre = oceanHeightAt(point.xz);
+        gradient.x = (oceanHeightAt(point.xz + vec2f(epsilon, 0.0)) -
+                      oceanHeightAt(point.xz - vec2f(epsilon, 0.0))) / (2.0 * epsilon);
+        gradient.y = (oceanHeightAt(point.xz + vec2f(0.0, epsilon)) -
+                      oceanHeightAt(point.xz - vec2f(0.0, epsilon))) / (2.0 * epsilon);
+        residual = point.y - centre;
+        if (abs(residual) < 1e-4) { break; }
+        let derivative = ray.direction.y - dot(gradient, ray.direction.xz);
+        if (abs(derivative) < 1e-5) { return vec4f(-1.0); }
+        t -= clamp(residual / derivative, -10.0, 10.0);
+        if (t < ray.minDistance || t > maximum) { return vec4f(-1.0); }
+    }
+    let point = ray.origin + t * ray.direction;
+    residual = point.y - oceanHeightAt(point.xz);
+    if (!insideOcean(point.xz) || abs(residual) > 0.02) { return vec4f(-1.0); }
+    return vec4f(t, gradient.x, gradient.y, 1.0);
+}
 
 fn boxHit(node: Node, origin: vec3<f32>, direction: vec3<f32>, minT: f32, maxT: f32) -> bool {
     var lo = minT;
@@ -87,6 +195,13 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     var best = ray.maxDistance;
     var bestNormal = vec3<f32>(0.0);
     var bestId = -1;
+    let sea = oceanHit(ray, best);
+    if (sea.w > 0.5) {
+        best = sea.x;
+        bestNormal = normalize(vec3f(-sea.y, 1.0, -sea.z));
+        if (dot(bestNormal, ray.direction) > 0.0) { bestNormal = -bestNormal; }
+        bestId = ocean.ids.x;
+    }
     var tlasIndex = 0u;
     while (tlasIndex < arrayLength(&tlasNodes)) {
         let top = tlasNodes[tlasIndex];

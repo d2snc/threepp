@@ -54,7 +54,7 @@ gets a `Session` with `goto`, `verdict`, `eval`, `wait_for`, `drag`, `key`, `scr
 | `webgpu_test_materials`       | PBR lighting, DataTexture orientation, instance colours, a screen-space sprite's rectangle, FogExp2, an environment furnace, equirectangular sky orientation |
 | `webgpu_test_resize`          | `setSize`, `setPixelRatio`, `setRenderScale`, viewport and scissor      |
 | `webgpu_test_device_loss`     | `simulateDeviceLoss()` is reported, the renderer recovers and draws correctly |
-| `webgpu_test_sensors`         | `SensorRayTracer`: nearest hit with distance, normal and instance id (InstancedMesh too), misses, maxRange, four scans in flight, a removed object |
+| `webgpu_test_sensors`         | `SensorRayTracer`: nearest hit with distance, normal and instance id (InstancedMesh and procedural FFT ocean too), misses, maxRange, four scans in flight, a removed object |
 | `webgpu_test_cache`           | objects replaced every frame leave the GPU caches and the sensor BVH set, as streamed terrain tiles must |
 | `webgpu_test_shadows`         | four cascades, off-camera caster coverage and the cast/receive/global switches |
 | `webgpu_test_temporal`        | temporal upscale, convergence, disocclusion, history resets and the disabled path |

@@ -1,10 +1,12 @@
 #include "WebGPUSensors.hpp"
+#include "WebGPUOcean.hpp"
 
 #include "threepp/core/BufferGeometry.hpp"
 #include "threepp/core/Object3D.hpp"
 #include "threepp/materials/Material.hpp"
 #include "threepp/math/Matrix4.hpp"
 #include "threepp/objects/InstancedMesh.hpp"
+#include "threepp/objects/DisplacedMesh.hpp"
 #include "threepp/objects/Mesh.hpp"
 
 #include <algorithm>
@@ -47,10 +49,17 @@ namespace threepp::webgpu {
         alive_.reset();
     }
 
-    void Sensors::create(Context& context, Pipelines& pipelines) {
+    void Sensors::create(Context& context, Pipelines& pipelines, Oceans& oceans) {
         reset();
         context_ = &context;
         pipelines_ = &pipelines;
+        oceans_ = &oceans;
+        GpuOcean disabled;
+        oceanInfoBuffer_ = uploadBuffer(&disabled, sizeof(disabled), wgpu::BufferUsage::Uniform,
+                                        "threepp sensor ocean parameters");
+        const std::array<float, 4> zeros{};
+        oceanDummyBuffer_ = uploadBuffer(zeros.data(), sizeof(zeros), wgpu::BufferUsage::Storage,
+                                         "threepp sensor disabled ocean field");
     }
 
     void Sensors::reset() {
@@ -64,6 +73,9 @@ namespace threepp::webgpu {
         instanceRefCount_ = 0;
         instanceCount_ = 0;
         sceneReady_ = false;
+        ocean_ = nullptr;
+        oceanInfoBuffer_ = nullptr;
+        oceanDummyBuffer_ = nullptr;
         for (auto& slot: slots_) {
             // Pending readbacks settle as failures; their callbacks check the
             // generation, so bumping it here detaches them from the slot.
@@ -80,6 +92,7 @@ namespace threepp::webgpu {
         }
         context_ = nullptr;
         pipelines_ = nullptr;
+        oceans_ = nullptr;
     }
 
     Sensors::Stats Sensors::stats() const {
@@ -254,9 +267,17 @@ namespace threepp::webgpu {
     void Sensors::update(Object3D& scene, std::uint64_t frame) {
         if (!context_ || !context_->valid()) return;
         std::vector<Mesh*> meshes;
+        ocean_ = nullptr;
         scene.traverseVisible([&](Object3D& object) {
             auto* mesh = dynamic_cast<Mesh*>(&object);
             if (!mesh || !mesh->geometry() || !mesh->material() || !mesh->material()->visible) return;
+            // The FFT surface is traced procedurally from the same GPU fields;
+            // its million-triangle placeholder topology is neither current
+            // after compute displacement nor a useful BLAS to build in WASM.
+            if (auto* displaced = dynamic_cast<DisplacedMesh*>(mesh)) {
+                if (!ocean_) ocean_ = displaced;
+                return;
+            }
             refresh(*mesh->geometry(), frame);
             const auto it = geometries_.find(mesh->geometry()->id);
             if (it == geometries_.end() || it->second.triangleCount == 0) return;
@@ -391,11 +412,26 @@ namespace threepp::webgpu {
 
         // The TLAS binding covers exactly the current tree: the kernel walks
         // arrayLength(&tlasNodes) nodes, and the buffer may be larger.
-        std::array<wgpu::BindGroupEntry, 8> entries{};
-        const std::array<wgpu::Buffer, 8> buffers{tlasNodeBuffer_, instanceRefBuffer_, instanceBuffer_, nodes_.buffer,
-                                                  triangles_.buffer, slot.rayBuffer, slot.outputBuffer,
-                                                  slot.infoBuffer};
-        const std::array<std::uint64_t, 8> sizes{
+        GpuOcean oceanInfo;
+        wgpu::Buffer oceanHeights = oceanDummyBuffer_;
+        Oceans::SensorData oceanData;
+        if (ocean_ && oceans_ && oceans_->sensorData(ocean_->id, oceanData)) {
+            oceanInfo.counts = oceanData.counts;
+            oceanInfo.offsets = oceanData.offsets;
+            oceanInfo.tiles = oceanData.tiles;
+            oceanInfo.extent = oceanData.extent;
+            oceanInfo.shape = oceanData.shape;
+            const auto id = instanceIds_.find(ocean_->id);
+            oceanInfo.ids[0] = static_cast<std::int32_t>(id == instanceIds_.end() ? 0u : id->second);
+            oceanHeights = oceanData.heights;
+        }
+        context_->queue.WriteBuffer(oceanInfoBuffer_, 0, &oceanInfo, sizeof(oceanInfo));
+
+        std::array<wgpu::BindGroupEntry, 10> entries{};
+        const std::array<wgpu::Buffer, 10> buffers{tlasNodeBuffer_, instanceRefBuffer_, instanceBuffer_, nodes_.buffer,
+                                                   triangles_.buffer, slot.rayBuffer, slot.outputBuffer,
+                                                   slot.infoBuffer, oceanInfoBuffer_, oceanHeights};
+        const std::array<std::uint64_t, 10> sizes{
                 tlasNodeCount_ * kRecordBytes,
                 std::max<std::uint64_t>(16u, alignTo(instanceRefCount_ * sizeof(std::uint32_t), 4u)),
                 instanceCount_ * sizeof(GpuInstance),
@@ -403,7 +439,9 @@ namespace threepp::webgpu {
                 triangles_.buffer.GetSize(),
                 slot.rayBuffer.GetSize(),
                 slot.outputBuffer.GetSize(),
-                sizeof(info)};
+                sizeof(info),
+                sizeof(oceanInfo),
+                oceanHeights.GetSize()};
         for (std::uint32_t i = 0; i < entries.size(); ++i) {
             entries[i].binding = i;
             entries[i].buffer = buffers[i];
