@@ -75,6 +75,11 @@ int main() {
         // Raw IFFT fields divide by tile size: 4 / 8 = a +0.5 m surface.
         ocean->externalCascades[0].height[i] = 4.f;
     }
+    ocean->wakeField.resolution = 32;
+    ocean->wakeField.patches = 1;
+    ocean->wakeField.rippleResolution = 32;
+    ocean->wakePatches[0].centerX = ocean->wakePatches[0].centerZ = 0.f;
+    ocean->wakePatches[0].size = ocean->wakePatches[0].rippleSize = 8.f;
     scene.add(ocean);
     renderer.setObjectInstanceId(*front, 7);
     renderer.setObjectInstanceId(*back, 8);
@@ -90,12 +95,23 @@ int main() {
     Report report;
     int frame = 0;
     int stage = 0;
+    double simTime = 0;
     std::array<int, 4> handles{};
     bool done = false;
     canvas.animate([&] {
         if (done) return;
+        ocean->clearWakeSources();
+        DisplacedMesh::WakeSource pressure;
+        pressure.x0 = -1.f;
+        pressure.x1 = 0.f;
+        pressure.radius = 1.f;
+        pressure.push = 5.0e5f;
+        pressure.patch = 0;
+        ocean->addWakeSource(pressure);
+        simTime += 1.0 / 30.0;
+        renderer.setSimTime(simTime);
         renderer.render(scene, camera);
-        if (++frame < 3) return;
+        if (++frame < 8) return;
 
         if (stage == 0) {
             for (auto& handle: handles) handle = renderer.scanLidarBegin(beams, params);
@@ -134,8 +150,9 @@ int main() {
                 report.check(hits[3].hitInstanceId == 0 && near(hits[3].distance, diagonal),
                              "an unlabelled object reports id 0: " + describe(hits[3]));
                 report.check(hits[4].hitInstanceId == -1 && hits[4].returnNo == 0, "a miss reports -1: " + describe(hits[4]));
-                report.check(hits[5].hitInstanceId == 42 && near(hits[5].distance, 1.5f) && hits[5].normal.y > 0.99f,
-                             "the procedural FFT ocean, not its flat placeholder mesh: " + describe(hits[5]));
+                report.check(hits[5].hitInstanceId == 42 && hits[5].distance > 1.51f && hits[5].distance < 2.5f &&
+                                     hits[5].normal.y > 0.8f,
+                             "the procedural FFT ocean includes its producer-wake height: " + describe(hits[5]));
             }
             // Blocking form, with a range that stops short of the front box.
             LidarParams shortRange;

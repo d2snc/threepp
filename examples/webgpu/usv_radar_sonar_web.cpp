@@ -2,6 +2,7 @@
 #include "threepp/canvas/Canvas.hpp"
 #include "threepp/core/Clock.hpp"
 #include "threepp/extras/marine/UsvRig.hpp"
+#include "threepp/extras/marine/VesselWash.hpp"
 #include "threepp/extras/terrain/GeoScene.hpp"
 #include "threepp/helpers/ImagingSonar.hpp"
 #include "threepp/helpers/MarineRadar.hpp"
@@ -261,6 +262,14 @@ int main() {
         oceanOptions.fftSize = 512;
         auto ocean = Ocean::create(oceanOptions);
         ocean->setWeather(*weather);
+        // Producer wake: 256² is fine enough for the Mariner's 0.5 m draft
+        // while leaving headroom for radar, sonar and the three FFT cascades.
+        // These allocation knobs are latched by the renderer on first use.
+        ocean->wakeField.resolution = 256;
+        ocean->wakeField.patches = 1;
+        ocean->wakeField.rippleResolution = 256;
+        ocean->wakeField.rippleLife = 14.f;
+        ocean->wakeField.rippleGain = 1.f;
         scene->add(ocean);
         renderer.setObjectInstanceId(*ocean, ID_SEA);
 
@@ -289,6 +298,17 @@ int main() {
         const float initialHeading = std::atan2(-(ahead.z - initial.z), ahead.x - initial.x);
         rig.seat(initial.x, initial.z, initialHeading);
         rig.place(*boat);
+        marine::VesselWash::Hull washHull;
+        washHull.length = 5.98f;
+        washHull.halfLength = 2.95f;
+        washHull.halfBeam = 0.85f;
+        washHull.centre = -0.10f;
+        washHull.mass = rig.mass();
+        washHull.draft = 0.50f;
+        washHull.waves = marine::VesselWash::Waves::Strips;
+        const float rippleSize = marine::VesselWash::rippleCell(washHull.length, 4.f) *
+                                 static_cast<float>(ocean->wakeField.rippleResolution);
+        marine::VesselWash wash(*ocean, 0, washHull, 120.f, std::clamp(rippleSize, 30.f, 90.f));
 
         MarineRadarModel radarModel = queryFlag("array") ? MarineRadarModel::OpenArray4ft() :
                                                             MarineRadarModel::Radome24in();
@@ -378,6 +398,16 @@ int main() {
             rig.advance(dt, std::max(1, static_cast<int>(std::ceil(dt * 240.f))));
             rig.place(*boat);
             ocean->warpToward(rig.position().x, rig.position().z, 0.07f);
+            Vector3 forward(1, 0, 0);
+            forward.applyQuaternion(rig.orientation());
+            ocean->clearWakeSources();
+            marine::VesselWash::Propulsor jet;
+            jet.name = "waterjet";
+            jet.position = rig.toWorld(Vector3(-2.8f, 0.16f, 0.f));
+            jet.force = Vector3(forward).multiplyScalar(std::max(rig.throttle(), 0.f) * 7500.f);
+            jet.radius = 0.075f;
+            jet.jet = true;
+            wash.update(dt, Vector3(rig.position().x, 0.f, rig.position().z), forward, rig.velocity(), {jet});
 
             const float trafficAngle = 0.012f * simTime + 1.f;
             otterX->position.set(430 + 210 * std::cos(trafficAngle), 0.05f, 690 + 210 * std::sin(trafficAngle));
@@ -386,8 +416,6 @@ int main() {
             const auto otterPosition = route.at(route.total * 0.62f + 300.f * shuttle);
             otter->position.set(otterPosition.x, 0.1f, otterPosition.z - 45.f);
 
-            Vector3 forward(1, 0, 0);
-            forward.applyQuaternion(rig.orientation());
             Vector3 target(rig.position());
             target.addScaledVector(forward, 14.f);
             const float chase = std::atan2(forward.x, forward.z) + 205.f * PI / 180.f;

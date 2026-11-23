@@ -41,6 +41,8 @@ struct OceanInfo {
     extent: vec4f, // half x/z, centre x/z
     shape: vec4f,  // base y, normal step, active, reserved
     ids: vec4i,    // stable instance id in x
+    wake: vec4u,   // resolution, layers, live mask, vec2 offset
+    wakePatches: array<vec4f, 8>, // origin x/z, size, texel
 };
 
 @group(0) @binding(0) var<storage, read> tlasNodes: array<Node>;
@@ -100,6 +102,7 @@ fn oceanBicubic(offset: u32, n: u32, uv: vec2f) -> f32 {
 
 fn oceanHeightAt(p: vec2f) -> f32 {
     var height = 0.0;
+    var wakeHeight = 0.0;
     if ((ocean.counts.w & 1u) != 0u) {
         height += oceanBicubic(ocean.offsets.x, ocean.counts.x, p / ocean.tiles.x) / ocean.tiles.x;
     }
@@ -111,7 +114,26 @@ fn oceanHeightAt(p: vec2f) -> f32 {
     if ((ocean.counts.w & 4u) != 0u) {
         height += oceanBilinear(ocean.offsets.z, ocean.counts.z, p / ocean.tiles.z) / ocean.tiles.z;
     }
-    return ocean.shape.x + height * ocean.tiles.w;
+    if (ocean.wake.x > 0u) {
+        let n = ocean.wake.x;
+        for (var layer = 0u; layer < 8u; layer++) {
+            if (layer >= ocean.wake.y || (ocean.wake.z & (1u << layer)) == 0u) { continue; }
+            let layerInfo = ocean.wakePatches[layer];
+            let uv = (p - layerInfo.xy) / layerInfo.z;
+            if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { continue; }
+            let at = ocean.wake.w + layer * n * n;
+            let q = clamp(uv * f32(n) - vec2f(0.5), vec2f(0.0), vec2f(f32(n - 1u)));
+            let lo = vec2u(floor(q));
+            let hi = min(lo + vec2u(1u), vec2u(n - 1u));
+            let f = fract(q);
+            let a = oceanHeights[at + lo.y * n + lo.x].x;
+            let b = oceanHeights[at + lo.y * n + hi.x].x;
+            let c = oceanHeights[at + hi.y * n + lo.x].x;
+            let d = oceanHeights[at + hi.y * n + hi.x].x;
+            wakeHeight += mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+    }
+    return ocean.shape.x + height * ocean.tiles.w + wakeHeight;
 }
 
 fn insideOcean(p: vec2f) -> bool {

@@ -27,11 +27,16 @@ namespace threepp::webgpu {
             std::array<float, 4> tiles{};         // tile sizes, wave scale
             std::array<float, 4> extent{};        // half x/z, centre x/z
             std::array<float, 4> shape{};         // base y, normal step, active, reserved
+            std::array<std::uint32_t, 4> wake{};  // resolution, layers, live mask, vec2 offset
+            std::array<std::array<float, 4>, 8> wakePatches{};// origin x/z, size, texel
         };
 
         void create(Context& context);
         void reset();
         void beginFrame(std::uint64_t frame);
+        // Adds the GPU-written foam colour channel before Resources uploads
+        // the geometry. Safe to call every frame.
+        void ensureGeometry(DisplacedMesh& mesh);
         void prepare(DisplacedMesh& mesh, GeometryBuffers& geometry);
         void encode(wgpu::CommandEncoder& encoder, float elapsedSeconds);
         void afterSubmit();
@@ -39,6 +44,8 @@ namespace threepp::webgpu {
 
         [[nodiscard]] std::size_t oceanCount() const { return states_.size(); }
         [[nodiscard]] std::size_t cascadeCount() const;
+        [[nodiscard]] std::size_t wakePatchCount() const;
+        [[nodiscard]] std::uint64_t wakeSteps() const;
         [[nodiscard]] std::size_t readbacksCompleted() const { return readbacksCompleted_; }
         [[nodiscard]] bool sensorData(unsigned objectId, SensorData& target) const;
 
@@ -59,15 +66,27 @@ namespace threepp::webgpu {
         std::size_t readbacksCompleted_ = 0;
 
         wgpu::ShaderModule spectrumModule_;
+        wgpu::ShaderModule packModule_;
+        wgpu::ShaderModule wakeModule_;
+        wgpu::ShaderModule sensorWakeModule_;
         wgpu::ShaderModule displaceModule_;
         wgpu::BindGroupLayout spectrumLayout_;
         wgpu::BindGroupLayout fftLayout_;
+        wgpu::BindGroupLayout packLayout_;
+        wgpu::BindGroupLayout wakeLayout_;
+        wgpu::BindGroupLayout sensorWakeLayout_;
         wgpu::BindGroupLayout displaceLayout_;
         wgpu::PipelineLayout spectrumPipelineLayout_;
         wgpu::PipelineLayout fftPipelineLayout_;
+        wgpu::PipelineLayout packPipelineLayout_;
+        wgpu::PipelineLayout wakePipelineLayout_;
+        wgpu::PipelineLayout sensorWakePipelineLayout_;
         wgpu::PipelineLayout displacePipelineLayout_;
         wgpu::ComputePipeline buildSpectrumPipeline_;
         wgpu::ComputePipeline evolvePipeline_;
+        wgpu::ComputePipeline packPipeline_;
+        wgpu::ComputePipeline wakePipeline_;
+        wgpu::ComputePipeline sensorWakePipeline_;
         wgpu::ComputePipeline displacePipeline_;
 
         void createPipelines();

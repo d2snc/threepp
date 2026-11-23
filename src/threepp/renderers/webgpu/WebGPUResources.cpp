@@ -155,9 +155,11 @@ namespace threepp::webgpu {
                 context_->queue.WriteBuffer(entry.buffers[slot], 0, data, bytes);
             } else {
                 auto usage = wgpu::BufferUsage::Vertex;
-                // The ocean compute path rewrites position and normal in
-                // place before the ordinary mesh/shadow passes consume them.
-                if (slot == 0 || slot == 1) usage |= wgpu::BufferUsage::Storage;
+                // The ocean compute path rewrites position, normal and its
+                // wake/foam vertex colour in place before mesh passes consume
+                // them. Storage on ordinary colour attributes is harmless and
+                // lets Resources stay independent of the owning Mesh type.
+                if (slot == 0 || slot == 1 || slot == 4) usage |= wgpu::BufferUsage::Storage;
                 entry.buffers[slot] = upload(data, bytes, usage, source.label);
             }
             entry.sources[slot] = attribute;

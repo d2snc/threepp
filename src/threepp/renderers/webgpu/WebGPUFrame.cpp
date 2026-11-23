@@ -669,6 +669,7 @@ namespace threepp::webgpu {
     }
 
     void FrameRenderer::prepareMesh(DrawItem& item) {
+        if (auto* ocean = dynamic_cast<DisplacedMesh*>(item.mesh)) oceans_->ensureGeometry(*ocean);
         if (!prepareGeometry(item)) return;
         if (auto* ocean = dynamic_cast<DisplacedMesh*>(item.mesh)) oceans_->prepare(*ocean, *item.buffers);
         auto& mesh = *item.mesh;

@@ -3,10 +3,14 @@
 #include "WebGPUCommon.hpp"
 
 #include "threepp/math/Rng.hpp"
+#include "threepp/core/BufferAttribute.hpp"
 #include "threepp/objects/DisplacedMesh.hpp"
 #include "threepp/renderers/webgpu/shaders/ocean_displace.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/ocean_ifft.wgsl.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_pack.wgsl.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_sensor_wake.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/ocean_spectrum.wgsl.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_wake.wgsl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,8 +42,47 @@ namespace threepp::webgpu {
             std::array<float, 4> hull0{};
             std::array<float, 4> hull1{};
             std::array<float, 4> hull2{};
+            std::array<std::uint32_t, 4> fieldOffsets{};
+            std::array<std::uint32_t, 4> wakeCounts{};
+            std::array<float, 4> wakeLook{};
+            std::array<std::array<float, 4>, DisplacedMesh::kMaxWakePatches> wakePatches{};
         };
-        static_assert(sizeof(DisplaceUniforms) == 128);
+        static_assert(sizeof(DisplaceUniforms) == 304);
+
+        struct alignas(16) PackUniforms {
+            std::array<std::uint32_t, 4> values{};// count, destination, reserved
+        };
+        static_assert(sizeof(PackUniforms) == 16);
+
+        struct alignas(16) WakePatchGpu {
+            std::array<float, 4> current{};
+            std::array<float, 4> previous{};
+            std::array<float, 4> ripple{};
+        };
+        static_assert(sizeof(WakePatchGpu) == 48);
+
+        struct alignas(16) WakeUniforms {
+            std::array<std::uint32_t, 4> counts{};
+            std::array<float, 4> time{};
+            std::array<float, 4> lives0{};
+            std::array<float, 4> lives1{};
+            std::array<WakePatchGpu, DisplacedMesh::kMaxWakePatches> patches{};
+        };
+        static_assert(sizeof(WakeUniforms) == 448);
+
+        struct alignas(16) WakeSourceGpu {
+            std::array<float, 4> path{};
+            std::array<float, 4> motion{};
+            std::array<float, 4> contents{};
+            std::array<float, 4> shape{};
+            std::array<float, 4> depth{};
+        };
+        static_assert(sizeof(WakeSourceGpu) == 80);
+
+        struct alignas(16) SensorWakeUniforms {
+            std::array<std::uint32_t, 4> counts{};
+        };
+        static_assert(sizeof(SensorWakeUniforms) == 16);
 
         struct SeaSignature {
             std::uint32_t size = 0;
@@ -165,6 +208,8 @@ namespace threepp::webgpu {
             wgpu::Buffer uniforms;
             wgpu::BindGroup spectrumGroup;
             wgpu::BindGroup fftGroup;
+            wgpu::Buffer packUniforms;
+            wgpu::BindGroup packGroup;
             SeaSignature signature;
             bool spectrumDirty = true;
         };
@@ -180,9 +225,30 @@ namespace threepp::webgpu {
         std::array<Cascade, 3> cascades;
         std::uint32_t mask = 0;
         wgpu::Buffer displaceUniforms;
-        wgpu::BindGroup displaceGroup;
+        wgpu::Buffer surface;
+        std::array<std::uint32_t, 3> surfaceOffsets{};
+        std::array<wgpu::BindGroup, 2> displaceGroups;
         const void* positionBuffer = nullptr;
         const void* normalBuffer = nullptr;
+        const void* colorBuffer = nullptr;
+        struct Wake {
+            std::uint32_t resolution = 0;
+            std::uint32_t layers = 0;
+            std::uint32_t liveMask = 0;
+            std::array<wgpu::Buffer, 2> fields;
+            wgpu::Buffer uniforms;
+            wgpu::Buffer sources;
+            std::array<wgpu::BindGroup, 2> groups;
+            wgpu::Buffer sensorUniforms;
+            std::array<wgpu::BindGroup, 2> sensorGroups;
+            std::uint32_t sensorOffset = 0;
+            std::array<float, DisplacedMesh::kMaxWakePatches> previousOriginX{};
+            std::array<float, DisplacedMesh::kMaxWakePatches> previousOriginZ{};
+            std::array<float, DisplacedMesh::kMaxWakePatches> previousSize{};
+            std::uint32_t parity = 0;
+            double previousTime = -1.0;
+            std::uint64_t steps = 0;
+        } wake;
         std::array<Readback, 4> readbacks;
         std::array<std::uint64_t, 6> readbackOffsets{};
         std::uint64_t readbackBytes = 0;
@@ -204,15 +270,27 @@ namespace threepp::webgpu {
         fftPipelines_.clear();
         jobs_.clear();
         spectrumModule_ = nullptr;
+        packModule_ = nullptr;
+        wakeModule_ = nullptr;
+        sensorWakeModule_ = nullptr;
         displaceModule_ = nullptr;
         spectrumLayout_ = nullptr;
         fftLayout_ = nullptr;
+        packLayout_ = nullptr;
+        wakeLayout_ = nullptr;
+        sensorWakeLayout_ = nullptr;
         displaceLayout_ = nullptr;
         spectrumPipelineLayout_ = nullptr;
         fftPipelineLayout_ = nullptr;
+        packPipelineLayout_ = nullptr;
+        wakePipelineLayout_ = nullptr;
+        sensorWakePipelineLayout_ = nullptr;
         displacePipelineLayout_ = nullptr;
         buildSpectrumPipeline_ = nullptr;
         evolvePipeline_ = nullptr;
+        packPipeline_ = nullptr;
+        wakePipeline_ = nullptr;
+        sensorWakePipeline_ = nullptr;
         displacePipeline_ = nullptr;
         context_ = nullptr;
         readbacksCompleted_ = 0;
@@ -228,22 +306,51 @@ namespace threepp::webgpu {
         fftLayout_ = layout(*context_, "threepp ocean IFFT layout",
                             {binding(0, wgpu::BufferBindingType::Storage),
                              binding(1, wgpu::BufferBindingType::Storage)});
-        std::vector<wgpu::BindGroupLayoutEntry> displaceEntries;
-        displaceEntries.push_back(binding(0, wgpu::BufferBindingType::Uniform, sizeof(DisplaceUniforms)));
-        for (std::uint32_t i = 1; i <= 6; ++i) displaceEntries.push_back(binding(i, wgpu::BufferBindingType::ReadOnlyStorage));
-        displaceEntries.push_back(binding(7, wgpu::BufferBindingType::Storage));
-        displaceEntries.push_back(binding(8, wgpu::BufferBindingType::Storage));
-        displaceLayout_ = layout(*context_, "threepp ocean displacement layout", displaceEntries);
+        packLayout_ = layout(*context_, "threepp ocean packing layout",
+                             {binding(0, wgpu::BufferBindingType::Uniform, sizeof(PackUniforms)),
+                              binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
+                              binding(2, wgpu::BufferBindingType::ReadOnlyStorage),
+                              binding(3, wgpu::BufferBindingType::Storage)});
+        wakeLayout_ = layout(*context_, "threepp ocean wake layout",
+                             {binding(0, wgpu::BufferBindingType::Uniform, sizeof(WakeUniforms)),
+                              binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
+                              binding(2, wgpu::BufferBindingType::ReadOnlyStorage),
+                              binding(3, wgpu::BufferBindingType::Storage)});
+        sensorWakeLayout_ = layout(*context_, "threepp ocean sensor-wake layout",
+                                   {binding(0, wgpu::BufferBindingType::Uniform, sizeof(SensorWakeUniforms)),
+                                    binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
+                                    binding(2, wgpu::BufferBindingType::Storage)});
+        displaceLayout_ = layout(*context_, "threepp ocean displacement layout",
+                                 {binding(0, wgpu::BufferBindingType::Uniform, sizeof(DisplaceUniforms)),
+                                  binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
+                                  binding(2, wgpu::BufferBindingType::ReadOnlyStorage),
+                                  binding(3, wgpu::BufferBindingType::Storage),
+                                  binding(4, wgpu::BufferBindingType::Storage),
+                                  binding(5, wgpu::BufferBindingType::Storage)});
         spectrumPipelineLayout_ = pipelineLayout(*context_, "threepp ocean spectrum pipeline layout", spectrumLayout_);
         fftPipelineLayout_ = pipelineLayout(*context_, "threepp ocean IFFT pipeline layout", fftLayout_);
+        packPipelineLayout_ = pipelineLayout(*context_, "threepp ocean packing pipeline layout", packLayout_);
+        wakePipelineLayout_ = pipelineLayout(*context_, "threepp ocean wake pipeline layout", wakeLayout_);
+        sensorWakePipelineLayout_ = pipelineLayout(*context_, "threepp ocean sensor-wake pipeline layout",
+                                                   sensorWakeLayout_);
         displacePipelineLayout_ = pipelineLayout(*context_, "threepp ocean displacement pipeline layout", displaceLayout_);
 
         spectrumModule_ = context_->createShader("ocean_spectrum.wgsl", {{wgsl::ocean_spectrumFile, wgsl::ocean_spectrum}});
+        packModule_ = context_->createShader("ocean_pack.wgsl", {{wgsl::ocean_packFile, wgsl::ocean_pack}});
+        wakeModule_ = context_->createShader("ocean_wake.wgsl", {{wgsl::ocean_wakeFile, wgsl::ocean_wake}});
+        sensorWakeModule_ = context_->createShader("ocean_sensor_wake.wgsl",
+                                                   {{wgsl::ocean_sensor_wakeFile, wgsl::ocean_sensor_wake}});
         displaceModule_ = context_->createShader("ocean_displace.wgsl", {{wgsl::ocean_displaceFile, wgsl::ocean_displace}});
         buildSpectrumPipeline_ = compute(*context_, "threepp ocean h0 pipeline", spectrumModule_, "buildH0",
                                          spectrumPipelineLayout_);
         evolvePipeline_ = compute(*context_, "threepp ocean evolve pipeline", spectrumModule_, "evolve",
                                   spectrumPipelineLayout_);
+        packPipeline_ = compute(*context_, "threepp ocean surface packing", packModule_, "pack",
+                                packPipelineLayout_);
+        wakePipeline_ = compute(*context_, "threepp ocean producer wake", wakeModule_, "step",
+                                wakePipelineLayout_);
+        sensorWakePipeline_ = compute(*context_, "threepp ocean sensor wake packing", sensorWakeModule_, "pack",
+                                      sensorWakePipelineLayout_);
         displacePipeline_ = compute(*context_, "threepp ocean displacement pipeline", displaceModule_, "displace",
                                     displacePipelineLayout_);
     }
@@ -338,6 +445,71 @@ namespace threepp::webgpu {
             cascade.displacement = buffer(*context_, "threepp ocean disabled displacement", 16u,
                                           wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
         }
+        std::uint64_t surfaceCells = 0;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            state->surfaceOffsets[i] = static_cast<std::uint32_t>(surfaceCells);
+            if ((state->mask & (1u << i)) != 0u) {
+                surfaceCells += std::uint64_t(state->cascades[i].size) * state->cascades[i].size;
+            }
+        }
+        state->surface = buffer(*context_, "threepp packed ocean surface", surfaceCells * 16u,
+                                wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            if ((state->mask & (1u << i)) == 0u) continue;
+            auto& cascade = state->cascades[i];
+            PackUniforms pack{{cascade.size * cascade.size, state->surfaceOffsets[i], 0u, 0u}};
+            cascade.packUniforms = buffer(*context_, "threepp ocean packing uniforms", sizeof(pack),
+                                          wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, &pack);
+            std::array<wgpu::BindGroupEntry, 4> entries{};
+            const std::array<wgpu::Buffer, 4> buffers{cascade.packUniforms, cascade.height,
+                                                       cascade.displacement, state->surface};
+            for (std::uint32_t b = 0; b < entries.size(); ++b) {
+                entries[b].binding = b;
+                entries[b].buffer = buffers[b];
+                entries[b].size = buffers[b].GetSize();
+            }
+            wgpu::BindGroupDescriptor descriptor{};
+            descriptor.label = "threepp ocean packing group";
+            descriptor.layout = packLayout_;
+            descriptor.entryCount = entries.size();
+            descriptor.entries = entries.data();
+            cascade.packGroup = context_->device.CreateBindGroup(&descriptor);
+        }
+
+        auto& wake = state->wake;
+        wake.resolution = mesh.wakeField.resolution;
+        if (wake.resolution > 512u) {
+            throw std::runtime_error("WebGPU wake resolution must be at most 512");
+        }
+        wake.layers = wake.resolution > 0u
+                ? std::clamp(mesh.wakeField.patches, 1u, DisplacedMesh::kMaxWakePatches)
+                : 1u;
+        const std::uint64_t wakeCells = wake.resolution > 0u
+                ? std::uint64_t(wake.resolution) * wake.resolution * wake.layers : 1u;
+        const auto wakeUsage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+        for (auto& field: wake.fields) {
+            field = buffer(*context_, "threepp ocean wake field", wakeCells * 32u, wakeUsage);
+        }
+        wake.uniforms = buffer(*context_, "threepp ocean wake uniforms", sizeof(WakeUniforms),
+                               wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
+        wake.sources = buffer(*context_, "threepp ocean wake sources",
+                              DisplacedMesh::kMaxWakeSources * sizeof(WakeSourceGpu), wakeUsage);
+        for (std::uint32_t parity = 0; parity < 2; ++parity) {
+            std::array<wgpu::BindGroupEntry, 4> entries{};
+            const std::array<wgpu::Buffer, 4> buffers{wake.uniforms, wake.sources, wake.fields[parity],
+                                                       wake.fields[1u - parity]};
+            for (std::uint32_t b = 0; b < entries.size(); ++b) {
+                entries[b].binding = b;
+                entries[b].buffer = buffers[b];
+                entries[b].size = buffers[b].GetSize();
+            }
+            wgpu::BindGroupDescriptor descriptor{};
+            descriptor.label = "threepp ocean wake group";
+            descriptor.layout = wakeLayout_;
+            descriptor.entryCount = entries.size();
+            descriptor.entries = entries.data();
+            wake.groups[parity] = context_->device.CreateBindGroup(&descriptor);
+        }
         std::uint64_t sensorBytes = 0;
         for (std::uint32_t i = 0; i < 3; ++i) {
             state->sensor.offsets[i] = static_cast<std::uint32_t>(sensorBytes / 8u);
@@ -345,8 +517,31 @@ namespace threepp::webgpu {
                 sensorBytes += std::uint64_t(state->cascades[i].size) * state->cascades[i].size * 8u;
             }
         }
+        wake.sensorOffset = static_cast<std::uint32_t>(sensorBytes / 8u);
+        if (wake.resolution > 0u) sensorBytes += wakeCells * 8u;
         state->sensor.heights = buffer(*context_, "threepp packed sensor ocean heights", sensorBytes,
                                        wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+        if (wake.resolution > 0u) {
+            SensorWakeUniforms sensorWake{{wake.resolution, wake.layers, wake.sensorOffset, 0u}};
+            wake.sensorUniforms = buffer(*context_, "threepp ocean sensor-wake uniforms", sizeof(sensorWake),
+                                         wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, &sensorWake);
+            for (std::uint32_t parity = 0; parity < 2; ++parity) {
+                std::array<wgpu::BindGroupEntry, 3> entries{};
+                const std::array<wgpu::Buffer, 3> buffers{wake.sensorUniforms, wake.fields[parity],
+                                                          state->sensor.heights};
+                for (std::uint32_t b = 0; b < entries.size(); ++b) {
+                    entries[b].binding = b;
+                    entries[b].buffer = buffers[b];
+                    entries[b].size = buffers[b].GetSize();
+                }
+                wgpu::BindGroupDescriptor descriptor{};
+                descriptor.label = "threepp ocean sensor-wake group";
+                descriptor.layout = sensorWakeLayout_;
+                descriptor.entryCount = entries.size();
+                descriptor.entries = entries.data();
+                wake.sensorGroups[parity] = context_->device.CreateBindGroup(&descriptor);
+            }
+        }
         state->displaceUniforms = buffer(*context_, "threepp ocean displacement uniforms", sizeof(DisplaceUniforms),
                                          wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
         std::uint64_t offset = 0;
@@ -371,46 +566,52 @@ namespace threepp::webgpu {
         jobs_.clear();
     }
 
+    void Oceans::ensureGeometry(DisplacedMesh& mesh) {
+        if (auto material = mesh.material()) material->vertexColors = true;
+        const auto geometry = mesh.geometry();
+        if (!geometry) return;
+        const auto* position = geometry->getAttribute("position");
+        if (!position || position->count() == 0) return;
+        const auto* colour = geometry->getAttribute("color");
+        if (colour && colour->count() >= position->count() && colour->itemSize() >= 4) return;
+        geometry->setAttribute("color", FloatBufferAttribute::create(
+                std::vector<float>(static_cast<std::size_t>(position->count()) * 4u, 1.f), 4));
+    }
+
     void Oceans::prepare(DisplacedMesh& mesh, GeometryBuffers& geometry) {
         auto& state = states_[mesh.id];
         if (!state) state = makeState(mesh);
         state->lastUsed = frame_;
         if (std::find(jobs_.begin(), jobs_.end(), state) == jobs_.end()) jobs_.push_back(state);
         if (state->positionBuffer != geometry.buffers[0].Get() ||
-            state->normalBuffer != geometry.buffers[1].Get()) {
+            state->normalBuffer != geometry.buffers[1].Get() ||
+            state->colorBuffer != geometry.buffers[4].Get()) {
             rebuildGroups(*state, geometry);
         }
     }
 
     void Oceans::rebuildGroups(State& state, GeometryBuffers& geometry) {
-        if (!geometry.buffers[0] || !geometry.buffers[1]) return;
-        std::array<wgpu::BindGroupEntry, 9> entries{};
-        entries[0].binding = 0;
-        entries[0].buffer = state.displaceUniforms;
-        entries[0].size = sizeof(DisplaceUniforms);
-        for (std::uint32_t i = 0; i < 3; ++i) {
-            auto& cascade = state.cascades[i];
-            entries[1u + 2u * i].binding = 1u + 2u * i;
-            entries[1u + 2u * i].buffer = cascade.height;
-            entries[1u + 2u * i].size = cascade.height.GetSize();
-            entries[2u + 2u * i].binding = 2u + 2u * i;
-            entries[2u + 2u * i].buffer = cascade.displacement;
-            entries[2u + 2u * i].size = cascade.displacement.GetSize();
+        if (!geometry.buffers[0] || !geometry.buffers[1] || !geometry.buffers[4]) return;
+        for (std::uint32_t parity = 0; parity < 2; ++parity) {
+            std::array<wgpu::BindGroupEntry, 6> entries{};
+            const std::array<wgpu::Buffer, 6> buffers{state.displaceUniforms, state.surface,
+                                                       state.wake.fields[parity], geometry.buffers[0],
+                                                       geometry.buffers[1], geometry.buffers[4]};
+            for (std::uint32_t b = 0; b < entries.size(); ++b) {
+                entries[b].binding = b;
+                entries[b].buffer = buffers[b];
+                entries[b].size = buffers[b].GetSize();
+            }
+            wgpu::BindGroupDescriptor descriptor{};
+            descriptor.label = "threepp ocean displacement group";
+            descriptor.layout = displaceLayout_;
+            descriptor.entryCount = entries.size();
+            descriptor.entries = entries.data();
+            state.displaceGroups[parity] = context_->device.CreateBindGroup(&descriptor);
         }
-        entries[7].binding = 7;
-        entries[7].buffer = geometry.buffers[0];
-        entries[7].size = geometry.buffers[0].GetSize();
-        entries[8].binding = 8;
-        entries[8].buffer = geometry.buffers[1];
-        entries[8].size = geometry.buffers[1].GetSize();
-        wgpu::BindGroupDescriptor descriptor{};
-        descriptor.label = "threepp ocean displacement group";
-        descriptor.layout = displaceLayout_;
-        descriptor.entryCount = entries.size();
-        descriptor.entries = entries.data();
-        state.displaceGroup = context_->device.CreateBindGroup(&descriptor);
         state.positionBuffer = geometry.buffers[0].Get();
         state.normalBuffer = geometry.buffers[1].Get();
+        state.colorBuffer = geometry.buffers[4].Get();
     }
 
     void Oceans::encode(wgpu::CommandEncoder& encoder, float elapsedSeconds) {
@@ -482,6 +683,17 @@ namespace threepp::webgpu {
             }
             pass.End();
 
+            passDescriptor.label = "threepp ocean surface packing";
+            auto packPass = encoder.BeginComputePass(&passDescriptor);
+            packPass.SetPipeline(packPipeline_);
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                if ((state->mask & (1u << i)) == 0u) continue;
+                const auto& cascade = state->cascades[i];
+                packPass.SetBindGroup(0, cascade.packGroup);
+                packPass.DispatchWorkgroups((cascade.size * cascade.size + 63u) / 64u);
+            }
+            packPass.End();
+
             for (std::uint32_t i = 0; i < 3; ++i) {
                 if ((state->mask & (1u << i)) == 0u) continue;
                 const auto bytes = std::uint64_t(state->cascades[i].size) * state->cascades[i].size * 8u;
@@ -489,10 +701,90 @@ namespace threepp::webgpu {
                                            std::uint64_t(state->sensor.offsets[i]) * 8u, bytes);
             }
 
+            auto& wake = state->wake;
+            WakeUniforms wakeUniforms{};
+            std::vector<WakeSourceGpu> wakeSources;
+            if (wake.resolution > 0u) {
+                const double since = double(elapsedSeconds) - wake.previousTime;
+                const bool restart = wake.previousTime < 0.0 || since < 0.0;
+                const float wakeDt = restart ? 0.f : std::min(static_cast<float>(since), 0.1f);
+                wake.previousTime = elapsedSeconds;
+                std::uint32_t liveMask = 0;
+                for (std::uint32_t i = 0; i < wake.layers; ++i) {
+                    const auto& patch = mesh.wakePatches[i];
+                    if (!(patch.size > 0.f)) {
+                        wake.previousSize[i] = 0.f;
+                        continue;
+                    }
+                    const float texel = patch.size / static_cast<float>(wake.resolution);
+                    const float originX = std::floor((patch.centerX - 0.5f * patch.size) / texel) * texel;
+                    const float originZ = std::floor((patch.centerZ - 0.5f * patch.size) / texel) * texel;
+                    const bool history = wake.previousSize[i] == patch.size;
+                    auto& gpu = wakeUniforms.patches[i];
+                    gpu.current = {originX, originZ, patch.size, texel};
+                    gpu.previous = {history ? wake.previousOriginX[i] : originX,
+                                    history ? wake.previousOriginZ[i] : originZ,
+                                    patch.size, history ? 1.f : 0.f};
+                    const bool ownRipple = patch.rippleSize > 0.f;
+                    const float rippleSize = ownRipple ? patch.rippleSize : patch.size;
+                    gpu.ripple = {ownRipple ? patch.rippleCenterX - 0.5f * rippleSize : originX,
+                                  ownRipple ? patch.rippleCenterZ - 0.5f * rippleSize : originZ,
+                                  rippleSize,
+                                  std::max(patch.eddy > 0.f ? patch.eddy : mesh.wakeField.eddyTexels * texel,
+                                           3.f * texel)};
+                    wake.previousOriginX[i] = originX;
+                    wake.previousOriginZ[i] = originZ;
+                    wake.previousSize[i] = patch.size;
+                    liveMask |= 1u << i;
+                }
+                const auto sourceCount = std::min<std::size_t>(mesh.wakeSources.size(),
+                                                                DisplacedMesh::kMaxWakeSources);
+                wakeSources.resize(sourceCount);
+                for (std::size_t i = 0; i < sourceCount; ++i) {
+                    const auto& source = mesh.wakeSources[i];
+                    auto& gpu = wakeSources[i];
+                    gpu.path = {source.x0, source.z0, source.x1, source.z1};
+                    gpu.motion = {source.vx, source.vz, source.radius, source.foam};
+                    gpu.contents = {source.aeration, source.turbulence, source.lane, source.push};
+                    gpu.shape = {source.ax, source.az, static_cast<float>(source.patch), source.taper};
+                    gpu.depth = {source.draft, 0.f, 0.f, 0.f};
+                }
+                const auto& field = mesh.wakeField;
+                wakeUniforms.counts = {wake.resolution, wake.layers,
+                                       static_cast<std::uint32_t>(sourceCount), liveMask};
+                wakeUniforms.time = {wakeDt, elapsedSeconds, std::max(field.rippleLife, 0.1f), field.rippleGain};
+                wakeUniforms.lives0 = {std::max(field.foamLife, 1e-3f), std::max(field.aerationLife, 1e-3f),
+                                       std::max(field.turbulenceLife, 1e-3f), std::max(field.laneLife, 1e-3f)};
+                wakeUniforms.lives1 = {std::max(field.velocityLife, 1e-3f), std::max(field.spread, 0.f),
+                                       std::max(field.foamThinning, 1.f), 0.f};
+                wake.liveMask = liveMask;
+                context_->queue.WriteBuffer(wake.uniforms, 0, &wakeUniforms, sizeof(wakeUniforms));
+                if (!wakeSources.empty()) {
+                    context_->queue.WriteBuffer(wake.sources, 0, wakeSources.data(),
+                                                wakeSources.size() * sizeof(WakeSourceGpu));
+                }
+                passDescriptor.label = "threepp ocean producer wake";
+                auto wakePass = encoder.BeginComputePass(&passDescriptor);
+                wakePass.SetPipeline(wakePipeline_);
+                wakePass.SetBindGroup(0, wake.groups[wake.parity]);
+                wakePass.DispatchWorkgroups((wake.resolution + 7u) / 8u,
+                                            (wake.resolution + 7u) / 8u, wake.layers);
+                wakePass.End();
+                wake.parity = 1u - wake.parity;
+                if (liveMask != 0u) ++wake.steps;
+                passDescriptor.label = "threepp ocean sensor wake packing";
+                auto sensorWakePass = encoder.BeginComputePass(&passDescriptor);
+                sensorWakePass.SetPipeline(sensorWakePipeline_);
+                sensorWakePass.SetBindGroup(0, wake.sensorGroups[wake.parity]);
+                sensorWakePass.DispatchWorkgroups(
+                        (wake.resolution * wake.resolution * wake.layers + 63u) / 64u);
+                sensorWakePass.End();
+            }
+
             DisplaceUniforms displacement{};
             const auto geometry = state->mesh->geometry();
             const auto* position = geometry ? geometry->getAttribute("position") : nullptr;
-            const auto vertexCount = position && state->positionBuffer && state->displaceGroup
+            const auto vertexCount = position && state->positionBuffer && state->displaceGroups[wake.parity]
                     ? static_cast<std::uint32_t>(position->count()) : 0u;
             displacement.counts = {vertexCount, mesh.lod.slots, state->cascades[0].size, state->cascades[1].size};
             displacement.moreCounts = {state->cascades[2].size, state->mask, mesh.gridWidth, mesh.gridDepth};
@@ -520,6 +812,14 @@ namespace threepp::webgpu {
             displacement.hull0 = {hull.centerX, hull.centerZ, hull.halfLength, hull.halfBeam};
             displacement.hull1 = {hull.sinYaw, hull.cosYaw, hull.centerY, hull.sternBeam};
             displacement.hull2 = {hull.pitch, hull.roll, mesh.hullContactOn() ? 1.f : 0.f, 0.f};
+            displacement.fieldOffsets = {state->surfaceOffsets[0], state->surfaceOffsets[1],
+                                         state->surfaceOffsets[2], 0u};
+            displacement.wakeCounts = {wake.resolution, wake.layers, wake.liveMask, 0u};
+            displacement.wakeLook = {std::max(mesh.wakeField.albedo, 0.f),
+                                     std::clamp(mesh.wakeField.lace, 0.f, 0.9f), 0.f, 0.f};
+            for (std::uint32_t i = 0; i < wake.layers; ++i) {
+                displacement.wakePatches[i] = wakeUniforms.patches[i].current;
+            }
             state->sensor.counts = {state->cascades[0].size, state->cascades[1].size,
                                     state->cascades[2].size, state->mask};
             state->sensor.tiles = {mesh.params.tileSize0, mesh.params.tileSize1, mesh.params.tileSize2,
@@ -527,12 +827,16 @@ namespace threepp::webgpu {
             state->sensor.extent = displacement.extent;
             state->sensor.shape = {mesh.matrixWorld ? mesh.matrixWorld->elements[13] : mesh.position.y,
                                    finest, 1.f, 0.f};
+            state->sensor.wake = {wake.resolution, wake.layers, wake.liveMask, wake.sensorOffset};
+            for (std::uint32_t i = 0; i < wake.layers; ++i) {
+                state->sensor.wakePatches[i] = wakeUniforms.patches[i].current;
+            }
             context_->queue.WriteBuffer(state->displaceUniforms, 0, &displacement, sizeof(displacement));
-            if (state->displaceGroup && vertexCount > 0) {
+            if (state->displaceGroups[wake.parity] && vertexCount > 0) {
                 passDescriptor.label = "threepp ocean vertex displacement";
                 auto displacePass = encoder.BeginComputePass(&passDescriptor);
                 displacePass.SetPipeline(displacePipeline_);
-                displacePass.SetBindGroup(0, state->displaceGroup);
+                displacePass.SetBindGroup(0, state->displaceGroups[wake.parity]);
                 displacePass.DispatchWorkgroups((vertexCount + 63u) / 64u);
                 displacePass.End();
             }
@@ -613,6 +917,18 @@ namespace threepp::webgpu {
         std::size_t count = 0;
         for (const auto& [_, state]: states_) count += std::popcount(state->mask);
         return count;
+    }
+
+    std::size_t Oceans::wakePatchCount() const {
+        std::size_t count = 0;
+        for (const auto& [_, state]: states_) count += std::popcount(state->wake.liveMask);
+        return count;
+    }
+
+    std::uint64_t Oceans::wakeSteps() const {
+        std::uint64_t result = 0;
+        for (const auto& [_, state]: states_) result += state->wake.steps;
+        return result;
     }
 
     bool Oceans::sensorData(unsigned objectId, SensorData& target) const {

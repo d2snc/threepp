@@ -421,6 +421,8 @@ namespace threepp::webgpu {
             oceanInfo.tiles = oceanData.tiles;
             oceanInfo.extent = oceanData.extent;
             oceanInfo.shape = oceanData.shape;
+            oceanInfo.wake = oceanData.wake;
+            oceanInfo.wakePatches = oceanData.wakePatches;
             const auto id = instanceIds_.find(ocean_->id);
             oceanInfo.ids[0] = static_cast<std::int32_t>(id == instanceIds_.end() ? 0u : id->second);
             oceanHeights = oceanData.heights;

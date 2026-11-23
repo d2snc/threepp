@@ -1074,6 +1074,8 @@ namespace threepp {
         info.oceans = pimpl_->oceans.oceanCount();
         info.oceanCascades = pimpl_->oceans.cascadeCount();
         info.oceanReadbacks = pimpl_->oceans.readbacksCompleted();
+        info.oceanWakePatches = pimpl_->oceans.wakePatchCount();
+        info.oceanWakeSteps = pimpl_->oceans.wakeSteps();
         return info;
     }
 

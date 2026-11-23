@@ -578,7 +578,7 @@ def test_rain(s: Session):
     return s.verdict(timeout=150)
 
 
-@case("webgpu_test_ocean", "three Phillips/JONSWAP FFT cascades displace the grid and asynchronously feed sampleHeight")
+@case("webgpu_test_ocean", "three Phillips/JONSWAP FFT cascades plus persistent producer wake displace the grid and feed sampleHeight")
 def test_ocean(s: Session):
     s.goto("webgpu_test_ocean.html")
     return s.verdict(timeout=180)

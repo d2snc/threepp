@@ -54,14 +54,14 @@ gets a `Session` with `goto`, `verdict`, `eval`, `wait_for`, `drag`, `key`, `scr
 | `webgpu_test_materials`       | PBR lighting, DataTexture orientation, instance colours, a screen-space sprite's rectangle, FogExp2, an environment furnace, equirectangular sky orientation |
 | `webgpu_test_resize`          | `setSize`, `setPixelRatio`, `setRenderScale`, viewport and scissor      |
 | `webgpu_test_device_loss`     | `simulateDeviceLoss()` is reported, the renderer recovers and draws correctly |
-| `webgpu_test_sensors`         | `SensorRayTracer`: nearest hit with distance, normal and instance id (InstancedMesh and procedural FFT ocean too), misses, maxRange, four scans in flight, a removed object |
+| `webgpu_test_sensors`         | `SensorRayTracer`: nearest hit with distance, normal and instance id (InstancedMesh and procedural FFT ocean + producer wake too), misses, maxRange, four scans in flight, a removed object |
 | `webgpu_test_cache`           | objects replaced every frame leave the GPU caches and the sensor BVH set, as streamed terrain tiles must |
 | `webgpu_test_shadows`         | four cascades, off-camera caster coverage and the cast/receive/global switches |
 | `webgpu_test_temporal`        | temporal upscale, convergence, disocclusion, history resets and the disabled path |
 | `webgpu_test_render_scale`    | deterministic controller steps and the 0.35–1.0 bounds |
 | `webgpu_test_imgui`           | overlay pixels, font texture protocol and mouse capture |
 | `webgpu_test_rain`            | rain-cell extinction, camera-following streaks and the no-rain identity path |
-| `webgpu_test_ocean`           | three FFT cascades, physical water transmission, GPU displacement and asynchronous `sampleHeight()` mirror |
+| `webgpu_test_ocean`           | three FFT cascades, physical water transmission, persistent producer wake/foam, GPU displacement and asynchronous `sampleHeight()` mirror |
 | `webgpu_smoke_present`        | the canvas is presented (screenshot), a drag moves OrbitControls, a key reaches Canvas, Shift+F goes fullscreen and the renderer follows the new canvas size |
 | `shell_no_webgpu`             | without `navigator.gpu` the shell says "WebGPU unavailable" and does not start the module |
 | `renderer_error_overlay`      | an adapter failure inside `WebGPURenderer` appears in the shell's overlay |

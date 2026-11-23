@@ -267,6 +267,8 @@ namespace threepp {
             std::size_t oceans = 0;           // live FFT-displaced ocean meshes
             std::size_t oceanCascades = 0;    // active FFT cascades
             std::size_t oceanReadbacks = 0;   // completed asynchronous height mirrors
+            std::size_t oceanWakePatches = 0; // live world-anchored producer wake patches
+            std::uint64_t oceanWakeSteps = 0; // persistent wake compute steps
         };
         [[nodiscard]] Info info() const;
 

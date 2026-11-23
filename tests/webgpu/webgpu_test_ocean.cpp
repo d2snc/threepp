@@ -57,6 +57,13 @@ int main() {
     ocean->params.windTheta = 0.5f;
     ocean->params.fetch = 8000.f;
     ocean->params.choppiness = 0.6f;
+    ocean->wakeField.resolution = 64;
+    ocean->wakeField.patches = 1;
+    ocean->wakeField.rippleResolution = 64;
+    ocean->wakePatches[0].centerX = 0.f;
+    ocean->wakePatches[0].centerZ = 0.f;
+    ocean->wakePatches[0].size = 20.f;
+    ocean->wakePatches[0].rippleSize = 20.f;
     scene.add(ocean);
 
     PerspectiveCamera camera(50, canvas.aspect(), 0.1f, 100.f);
@@ -68,11 +75,23 @@ int main() {
     Report report;
     int frame = 0;
     float heightAtZero = 0.f;
+    Rgb wakeBaseline;
+    Pixels wakeBaselinePixels;
     bool done = false;
     canvas.animate([&] {
         if (done) return;
         ++frame;
-        renderer.setSimTime(frame < 24 ? 0.0 : 2.0);
+        ocean->clearWakeSources();
+        if (frame > 20) {
+            DisplacedMesh::WakeSource source;
+            source.x0 = source.x1 = 0.f;
+            source.z0 = source.z1 = 0.f;
+            source.radius = 4.f;
+            source.foam = 1.f;
+            source.aeration = 0.8f;
+            ocean->addWakeSource(source);
+        }
+        renderer.setSimTime(frame <= 20 ? 0.0 : double(frame - 20) / 30.0);
         renderer.render(scene, camera);
 
         if (frame == 20) {
@@ -80,6 +99,8 @@ int main() {
             report.check(info.oceans == 1, "one displaced ocean is live");
             report.check(info.oceanCascades == 3, "three FFT cascades are live");
             report.check(info.oceanReadbacks > 0, "at least one height-field readback completed");
+            report.check(info.oceanWakePatches == 1 && info.oceanWakeSteps > 0,
+                         "one persistent producer-wake patch is stepping");
             bool allFields = true;
             for (const auto& field: ocean->heightFields) {
                 allFields = allFields && field.dim == 64 && field.data.size() == 64u * 64u * 2u &&
@@ -96,16 +117,33 @@ int main() {
             report.check(std::isfinite(amplitude) && amplitude > 0.01f && amplitude < 8.f,
                          "the mirrored sea has a finite non-zero amplitude: " + std::to_string(amplitude) + " m");
             const Pixels pixels{renderer.readRGBPixels(), 320, 240};
+            wakeBaselinePixels = pixels;
             report.check(pixels.valid(), "the displaced ocean frame reads back");
             if (pixels.valid()) {
                 const auto centre = pixels.at(160, 150);
+                wakeBaseline = centre;
                 report.check(difference(centre, Rgb{0x10, 0x20, 0x30}) > 8,
                              "the ocean covers the lower centre of the image: " + centre.str());
             }
         } else if (frame == 44) {
             const float moved = ocean->sampleHeight(1.3f, -0.7f);
             report.check(std::isfinite(moved) && std::abs(moved - heightAtZero) > 1e-3f,
-                         "the pinned t=2 field differs from t=0 by " + std::to_string(std::abs(moved - heightAtZero)) + " m");
+                         "the evolved field differs from t=0 by " + std::to_string(std::abs(moved - heightAtZero)) + " m");
+            const Pixels pixels{renderer.readRGBPixels(), 320, 240};
+            if (pixels.valid() && wakeBaselinePixels.valid()) {
+                const auto wakePixel = pixels.at(160, 150);
+                int brightestIncrease = -255;
+                for (int y = 70; y < 230; ++y) {
+                    for (int x = 20; x < 300; ++x) {
+                        brightestIncrease = std::max(brightestIncrease,
+                                pixels.at(x, y).luminance() - wakeBaselinePixels.at(x, y).luminance());
+                    }
+                }
+                report.check(brightestIncrease > 8,
+                             "foam/aeration alter the persistent wake (maximum luminance increase " +
+                                     std::to_string(brightestIncrease) + ", centre " + wakeBaseline.str() + " -> " +
+                                     wakePixel.str() + ")");
+            }
             report.note("status: " + renderer.statusMessage());
             done = true;
             report.publish();

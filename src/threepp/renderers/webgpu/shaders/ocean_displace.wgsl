@@ -12,24 +12,30 @@ struct Params {
     hull0: vec4f, // centre x/z, half length/beam
     hull1: vec4f, // sin yaw, cos yaw, centre y, stern beam
     hull2: vec4f, // pitch, roll, contact switch, reserved
+    fieldOffsets: vec4u, // first vec4 of FFT cascades 0..2
+    wakeCounts: vec4u, // resolution, layers, live mask, reserved
+    wakeLook: vec4f, // albedo, lace, reserved
+    wakePatches: array<vec4f, 8>, // origin x/z, size, texel
+};
+
+struct WakeCell {
+    a: vec4f, // ripple height, vertical speed, foam, aeration
+    b: vec4f, // turbulence, lane, flow x/z
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> height0: array<vec2f>;
-@group(0) @binding(2) var<storage, read> displacement0: array<vec2f>;
-@group(0) @binding(3) var<storage, read> height1: array<vec2f>;
-@group(0) @binding(4) var<storage, read> displacement1: array<vec2f>;
-@group(0) @binding(5) var<storage, read> height2: array<vec2f>;
-@group(0) @binding(6) var<storage, read> displacement2: array<vec2f>;
-@group(0) @binding(7) var<storage, read_write> positions: array<f32>;
-@group(0) @binding(8) var<storage, read_write> normals: array<f32>;
+@group(0) @binding(1) var<storage, read> surface: array<vec4f>;
+@group(0) @binding(2) var<storage, read> wakeField: array<WakeCell>;
+@group(0) @binding(3) var<storage, read_write> positions: array<f32>;
+@group(0) @binding(4) var<storage, read_write> normals: array<f32>;
+@group(0) @binding(5) var<storage, read_write> colors: array<f32>;
 
 fn wrapIndex(value: i32, n: u32) -> u32 {
     let m = value % i32(n);
     return u32(select(m + i32(n), m, m >= 0));
 }
 
-fn bilinear(field: ptr<storage, array<vec2f>, read>, n: u32, uv: vec2f) -> vec2f {
+fn bilinear(offset: u32, n: u32, uv: vec2f) -> vec4f {
     let p = fract(uv) * f32(n) - vec2f(0.5);
     let base = vec2i(floor(p));
     let f = fract(p);
@@ -37,10 +43,10 @@ fn bilinear(field: ptr<storage, array<vec2f>, read>, n: u32, uv: vec2f) -> vec2f
     let y0 = wrapIndex(base.y, n);
     let x1 = (x0 + 1u) & (n - 1u);
     let y1 = (y0 + 1u) & (n - 1u);
-    let a = (*field)[y0 * n + x0];
-    let b = (*field)[y0 * n + x1];
-    let c = (*field)[y1 * n + x0];
-    let d = (*field)[y1 * n + x1];
+    let a = surface[offset + y0 * n + x0];
+    let b = surface[offset + y0 * n + x1];
+    let c = surface[offset + y1 * n + x0];
+    let d = surface[offset + y1 * n + x1];
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
@@ -56,16 +62,16 @@ fn splineWeights(t: f32) -> vec4f {
 // C1 cubic B-spline reconstruction, matching DisplacedMesh::sampleHeight
 // and Vulkan's sampleBicubicRG. Storage buffers do not have a texture
 // sampler, so evaluate the 4x4 kernel explicitly.
-fn bicubic(field: ptr<storage, array<vec2f>, read>, n: u32, uv: vec2f) -> vec2f {
+fn bicubic(offset: u32, n: u32, uv: vec2f) -> vec4f {
     let p = fract(uv) * f32(n) - vec2f(0.5);
     let base = vec2i(floor(p));
     let wx = splineWeights(fract(p.x));
     let wy = splineWeights(fract(p.y));
-    var result = vec2f(0.0);
+    var result = vec4f(0.0);
     for (var y = 0; y < 4; y++) {
         for (var x = 0; x < 4; x++) {
             let index = wrapIndex(base.x + x - 1, n) + wrapIndex(base.y + y - 1, n) * n;
-            result += (*field)[index] * wx[x] * wy[y];
+            result += surface[offset + index] * wx[x] * wy[y];
         }
     }
     return result;
@@ -81,22 +87,25 @@ fn sampleSurface(p: vec2f) -> vec3f {
     var result = vec3f(0.0);
     if ((params.moreCounts.y & 1u) != 0u) {
         let q = cascadeDomain(0u, p) / params.waves.x;
-        let h = bicubic(&height0, params.counts.z, q).x / params.waves.x;
-        let d = bicubic(&displacement0, params.counts.z, q) / params.waves.x;
+        let field = bicubic(params.fieldOffsets.x, params.counts.z, q);
+        let h = field.x / params.waves.x;
+        let d = field.zw / params.waves.x;
         result += vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
     }
     if ((params.moreCounts.y & 2u) != 0u) {
         let q = cascadeDomain(1u, p) / params.waves.y;
-        let h = bicubic(&height1, params.counts.w, q).x / params.waves.y;
-        let domainD = bicubic(&displacement1, params.counts.w, q) / params.waves.y;
+        let field = bicubic(params.fieldOffsets.y, params.counts.w, q);
+        let h = field.x / params.waves.y;
+        let domainD = field.zw / params.waves.y;
         let d = vec2f(0.894427191 * domainD.x + 0.447213595 * domainD.y,
                     -0.447213595 * domainD.x + 0.894427191 * domainD.y);
         result += vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
     }
     if ((params.moreCounts.y & 4u) != 0u) {
         let q = cascadeDomain(2u, p) / params.waves.z;
-        let h = bilinear(&height2, params.moreCounts.x, q).x / params.waves.z;
-        let d = bilinear(&displacement2, params.moreCounts.x, q) / params.waves.z;
+        let field = bilinear(params.fieldOffsets.z, params.moreCounts.x, q);
+        let h = field.x / params.waves.z;
+        let d = field.zw / params.waves.z;
         result += vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
     }
     return result;
@@ -105,13 +114,47 @@ fn sampleSurface(p: vec2f) -> vec3f {
 fn sampleSmoothHeight(p: vec2f) -> f32 {
     var height = 0.0;
     if ((params.moreCounts.y & 1u) != 0u) {
-        height += bicubic(&height0, params.counts.z, p / params.waves.x).x / params.waves.x;
+        height += bicubic(params.fieldOffsets.x, params.counts.z, p / params.waves.x).x / params.waves.x;
     }
     if ((params.moreCounts.y & 2u) != 0u) {
         let q = cascadeDomain(1u, p) / params.waves.y;
-        height += bicubic(&height1, params.counts.w, q).x / params.waves.y;
+        height += bicubic(params.fieldOffsets.y, params.counts.w, q).x / params.waves.y;
     }
-    return height * params.waves.w;
+    return height * params.waves.w + sampleWake(p).x;
+}
+
+fn wakeAt(layer: u32, uv: vec2f) -> WakeCell {
+    let n = params.wakeCounts.x;
+    let p = clamp(uv * f32(n) - vec2f(0.5), vec2f(0.0), vec2f(f32(n - 1u)));
+    let lo = vec2u(floor(p));
+    let hi = min(lo + vec2u(1u), vec2u(n - 1u));
+    let f = fract(p);
+    let base = layer * n * n;
+    let c00 = wakeField[base + lo.y * n + lo.x];
+    let c10 = wakeField[base + lo.y * n + hi.x];
+    let c01 = wakeField[base + hi.y * n + lo.x];
+    let c11 = wakeField[base + hi.y * n + hi.x];
+    let a = mix(mix(c00.a, c10.a, f.x), mix(c01.a, c11.a, f.x), f.y);
+    let b = mix(mix(c00.b, c10.b, f.x), mix(c01.b, c11.b, f.x), f.y);
+    return WakeCell(a, b);
+}
+
+// height, foam, aeration and damped-wind-wave lane at a world point.
+fn sampleWake(p: vec2f) -> vec4f {
+    var result = vec4f(0.0);
+    if (params.wakeCounts.x == 0u) { return result; }
+    for (var layer = 0u; layer < 8u; layer++) {
+        if (layer >= params.wakeCounts.y || (params.wakeCounts.z & (1u << layer)) == 0u) { continue; }
+        let layerInfo = params.wakePatches[layer];
+        let uv = (p - layerInfo.xy) / layerInfo.z;
+        if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { continue; }
+        let state = wakeAt(layer, uv);
+        result.x += state.a.x;
+        result.y = max(result.y, state.a.z);
+        result.z = max(result.z, state.a.w);
+        result.w = max(result.w, state.b.y);
+    }
+    return result;
 }
 
 fn hullFade(p: vec2f) -> vec2f {
@@ -168,9 +211,10 @@ fn displace(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     let displacement = sampleSurface(rest);
+    let wake = sampleWake(rest);
     let hf = hullFade(rest);
     let position = vec3f(rest.x + displacement.x * hf.x,
-                         mix(hf.y, displacement.y, hf.x),
+                         mix(hf.y, displacement.y + wake.x, hf.x),
                          rest.y + displacement.z * hf.x);
     let step = max(params.shape.y, 0.02);
     // Cascade 2 is finer than the mesh and must not alias into its vertex
@@ -186,4 +230,10 @@ fn displace(@builtin(global_invocation_id) gid: vec3u) {
     normals[base] = normal.x;
     normals[base + 1u] = normal.y;
     normals[base + 2u] = normal.z;
+    let foam = clamp(max(wake.y, wake.z * params.wakeLook.y), 0.0, 1.0) * params.wakeLook.x;
+    let colourBase = vertex * 4u;
+    colors[colourBase] = 1.0 + 3.0 * foam;
+    colors[colourBase + 1u] = 1.0 + 4.0 * foam;
+    colors[colourBase + 2u] = 1.0 + 5.0 * foam;
+    colors[colourBase + 3u] = 1.0;
 }
