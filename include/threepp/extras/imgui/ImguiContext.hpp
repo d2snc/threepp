@@ -11,6 +11,11 @@
 #include <threepp/renderers/VulkanRenderer.hpp>
 #endif
 
+#ifdef THREEPP_WITH_WEBGPU
+#include <imgui_impl_wgpu.h>
+#include <threepp/renderers/WebGPURenderer.hpp>
+#endif
+
 #include <functional>
 
 #include <threepp/canvas/Canvas.hpp>
@@ -105,6 +110,33 @@ public:
             }
         } else
 #endif
+#ifdef THREEPP_WITH_WEBGPU
+        if (canvas.graphicsApi() == threepp::GraphicsAPI::WebGPU) {
+            // GLFW stays initialised "for other" (the delegated constructor);
+            // ImGui draws at the end of the renderer's output pass, over the
+            // tone-mapped image at output resolution.
+            webgpuRenderer_ = dynamic_cast<threepp::WebGPURenderer*>(&renderer);
+            if (webgpuRenderer_) {
+                initWebGpuBackend();
+                webgpuRenderer_->setOverlayCallback([this](void* renderPassEncoder) {
+                    if (!pendingDrawData_ || !webgpuInitialized_ ||
+                        webgpuRenderer_->nativeDevice() != webgpuDevice_) {
+                        return;
+                    }
+                    // The pass covers the output image; map ImGui's display to
+                    // exactly that, whatever GLFW reported as framebuffer scale.
+                    const auto output = webgpuRenderer_->outputSize();
+                    if (pendingDrawData_->DisplaySize.x > 0 && pendingDrawData_->DisplaySize.y > 0) {
+                        pendingDrawData_->FramebufferScale =
+                                ImVec2(static_cast<float>(output.width()) / pendingDrawData_->DisplaySize.x,
+                                       static_cast<float>(output.height()) / pendingDrawData_->DisplaySize.y);
+                    }
+                    ImGui_ImplWGPU_RenderDrawData(pendingDrawData_,
+                                                  static_cast<WGPURenderPassEncoder>(renderPassEncoder));
+                });
+            }
+        } else
+#endif
         {
             // GL path — reinitialize for OpenGL (undo the InitForOther from delegated ctor)
             ImGui_ImplGlfw_Shutdown();
@@ -127,7 +159,7 @@ public:
     ImguiContext& operator=(const ImguiContext&) = delete;
 
     void render() {
-        if (!glInitialized_ && !vulkanInitialized_) return;
+        if (!glInitialized_ && !vulkanInitialized_ && !webgpuInitialized_) return;
 
         if (!dpiAwareIsConfigured_) {
 
@@ -143,6 +175,19 @@ public:
 #ifdef THREEPP_WITH_VULKAN
         if (vulkanInitialized_) ImGui_ImplVulkan_NewFrame();
 #endif
+#ifdef THREEPP_WITH_WEBGPU
+        if (webgpuInitialized_) {
+            // After a device loss the renderer works on a new device: the
+            // backend's pipeline and textures belong to the old one.
+            if (webgpuRenderer_->nativeDevice() != webgpuDevice_) {
+                pendingDrawData_ = nullptr;
+                ImGui_ImplWGPU_Shutdown();
+                webgpuInitialized_ = false;
+                initWebGpuBackend();
+            }
+            if (webgpuInitialized_) ImGui_ImplWGPU_NewFrame();
+        }
+#endif
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
@@ -155,6 +200,11 @@ public:
         }
 #ifdef THREEPP_WITH_VULKAN
         if (vulkanInitialized_) {
+            pendingDrawData_ = ImGui::GetDrawData();
+        }
+#endif
+#ifdef THREEPP_WITH_WEBGPU
+        if (webgpuInitialized_) {
             pendingDrawData_ = ImGui::GetDrawData();
         }
 #endif
@@ -176,6 +226,12 @@ public:
             }
         }
 #endif
+#ifdef THREEPP_WITH_WEBGPU
+        if (webgpuRenderer_) webgpuRenderer_->setOverlayCallback(nullptr);
+        // WebGPU objects are reference counted: work already submitted keeps
+        // what it uses alive, so no wait is needed here.
+        if (webgpuInitialized_) ImGui_ImplWGPU_Shutdown();
+#endif
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
     }
@@ -195,12 +251,29 @@ protected:
 private:
     bool glInitialized_ = false;
     bool vulkanInitialized_ = false;
+    bool webgpuInitialized_ = false;
     bool dpiAwareIsConfigured_ = true;
     float dpiScale_ = 1.f;
     ImDrawData* pendingDrawData_ = nullptr;
 #ifdef THREEPP_WITH_VULKAN
     threepp::VulkanRenderer* vulkanRenderer_ = nullptr;
     VkDescriptorPool vulkanDescriptorPool_ = VK_NULL_HANDLE;
+#endif
+#ifdef THREEPP_WITH_WEBGPU
+    threepp::WebGPURenderer* webgpuRenderer_ = nullptr;
+    void* webgpuDevice_ = nullptr;// the device the backend was initialised on
+
+    void initWebGpuBackend() {
+        auto* device = static_cast<WGPUDevice>(webgpuRenderer_->nativeDevice());
+        if (!device) return;
+        ImGui_ImplWGPU_InitInfo info;
+        info.Device = device;
+        info.RenderTargetFormat = static_cast<WGPUTextureFormat>(webgpuRenderer_->outputFormat());
+        info.DepthStencilFormat = WGPUTextureFormat_Undefined;
+        ImGui_ImplWGPU_Init(&info);
+        webgpuDevice_ = device;
+        webgpuInitialized_ = true;
+    }
 #endif
 };
 

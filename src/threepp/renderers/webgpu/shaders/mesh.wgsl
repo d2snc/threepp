@@ -1,7 +1,10 @@
 // Forward HDR shading of meshes: MeshStandardMaterial / MeshPhysicalMaterial
 // with the three.js metallic-roughness BRDF, and MeshBasicMaterial unlit.
-// Output is linear radiance into the RGBA16Float scene target; tone mapping and
-// the sRGB encode happen in present.wgsl. Prefixed with common.wgsl and frame.wgsl.
+// Output is linear radiance into the RGBA16Float scene target, plus the
+// screen motion of the surface into the RG16Float motion target for the
+// temporal resolve; tone mapping and the sRGB encode happen in present.wgsl.
+// The sun's cascaded shadow map is sampled here too, and vsShadow / fsShadow
+// draw the casters into it. Prefixed with common.wgsl and frame.wgsl.
 //
 // Alpha carries coverage for the present pass: the target is cleared with
 // alpha 0, opaque surfaces write 1 and blended ones accumulate, so present.wgsl
@@ -10,7 +13,16 @@
 struct Object {
     model: mat4x4f,
     normalMatrix: mat4x4f,
+    previousModel: mat4x4f,// the previous render()'s model matrix
+    params: vec4f,// x: 1 when the object receives shadows
 };
+
+// The shadow pass's camera: one block per cascade, at a dynamic offset.
+struct ShadowPass {
+    viewProjection: mat4x4f,
+    params: vec4f,
+};
+@group(0) @binding(7) var<uniform> shadowPass: ShadowPass;
 
 // flags.y: which maps are bound; flags.z: shading switches; flags.w: bit i set
 // when map i reads the second UV set.
@@ -70,6 +82,12 @@ struct VertexIn {
     @location(8) instance2: vec4f,
     @location(9) instance3: vec4f,
     @location(10) instanceColor: vec3f,
+    // The instance matrix of the previous render(), interleaved with the
+    // current one in the same instance buffer.
+    @location(11) previousInstance0: vec4f,
+    @location(12) previousInstance1: vec4f,
+    @location(13) previousInstance2: vec4f,
+    @location(14) previousInstance3: vec4f,
 };
 
 struct VertexOut {
@@ -81,14 +99,24 @@ struct VertexOut {
     @location(4) color: vec4f,
     @location(5) tangent: vec4f,
     @location(6) viewDepth: f32,
+    @location(7) currentClip: vec4f,
+    @location(8) previousClip: vec4f,
+};
+
+struct FragmentOut {
+    @location(0) color: vec4f,
+    @location(1) motion: vec2f,
 };
 
 @vertex
 fn vsMain(v: VertexIn) -> VertexOut {
     // Missing attributes and the non-instanced case read a constant through a
-    // zero-stride buffer: identity instance matrix, white colours, zero normal.
+    // zero-stride buffer: identity instance matrices, white colours, zero normal.
     let instanceMatrix = mat4x4f(v.instance0, v.instance1, v.instance2, v.instance3);
     let world = object.model * instanceMatrix * vec4f(v.position, 1.0);
+    let previousInstance = mat4x4f(v.previousInstance0, v.previousInstance1, v.previousInstance2,
+                                   v.previousInstance3);
+    let previousWorld = object.previousModel * previousInstance * vec4f(v.position, 1.0);
 
     // three.js instancing: divide by the squared column lengths so a
     // non-uniformly scaled instance still gets a perpendicular normal.
@@ -109,6 +137,8 @@ fn vsMain(v: VertexIn) -> VertexOut {
     out.color = vertexColor * vec4f(v.instanceColor, 1.0);
     out.tangent = vec4f(model3 * (im * v.tangent.xyz), v.tangent.w);
     out.viewDepth = -(frame.view * world).z;
+    out.currentClip = frame.motionViewProjection * world;
+    out.previousClip = frame.previousViewProjection * previousWorld;
     return out;
 }
 
@@ -123,30 +153,60 @@ fn hasMap(bit: u32) -> bool {
     return (material.flags.y & bit) != 0u;
 }
 
-fn shIrradiance(n: vec3f) -> vec3f {
-    // Irradiance from the order-2 SH projection of the environment radiance
-    // (Ramamoorthi & Hanrahan), in the basis env_sh.wgsl projects onto.
-    let x = n.x;
-    let y = n.y;
-    let z = n.z;
-    var e = envSh[0].rgb * (PI * 0.282095);
-    let a1 = 2.0 * PI / 3.0 * 0.488603;
-    e += envSh[1].rgb * (a1 * y) + envSh[2].rgb * (a1 * z) + envSh[3].rgb * (a1 * x);
-    let a2 = PI / 4.0;
-    e += envSh[4].rgb * (a2 * 1.092548 * x * y);
-    e += envSh[5].rgb * (a2 * 1.092548 * y * z);
-    e += envSh[6].rgb * (a2 * 0.315392 * (3.0 * z * z - 1.0));
-    e += envSh[7].rgb * (a2 * 1.092548 * x * z);
-    e += envSh[8].rgb * (a2 * 0.546274 * (x * x - y * y));
-    return max(e, vec3f(0.0));
+// Visibility of the sun from one cascade: the receiver moved along its normal
+// by about a texel (less acne on slopes facing away from the light), then a
+// 3 x 3 grid of comparison taps, each of them bilinear (PCF).
+fn cascadeShadow(cascade: u32, worldPosition: vec3f, normal: vec3f) -> f32 {
+    let texel = frame.shadowTexels[cascade];
+    let offset = select(1.5 * texel, frame.shadowExtra.z, frame.shadowExtra.z > 0.0);
+    let p = frame.shadowMatrices[cascade] * vec4f(worldPosition + normal * offset, 1.0);
+    let depth = p.z + frame.shadowBiases[cascade];
+    if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || depth >= 1.0) {
+        return 1.0;
+    }
+    let tapStep = frame.shadow.z * frame.shadow.w;
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let uv = p.xy + vec2f(f32(x), f32(y)) * tapStep;
+            lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv, i32(cascade), depth);
+        }
+    }
+    return lit / 9.0;
 }
 
-fn envDirection(dir: vec3f) -> vec3f {
-    return (frame.envRotation * vec4f(dir, 0.0)).xyz;
+// The cascade covering this view depth, blended into the next one over the
+// last part of its range, and faded out toward the end of the last one so the
+// shadow distance shows no edge.
+fn sunShadow(worldPosition: vec3f, normal: vec3f, viewDepth: f32) -> f32 {
+    let count = u32(frame.shadow.y);
+    var cascade = count;
+    for (var c = 0u; c < count; c++) {
+        if (viewDepth < frame.shadowSplits[c]) {
+            cascade = c;
+            break;
+        }
+    }
+    if (cascade >= count) {
+        return 1.0;
+    }
+    var visibility = cascadeShadow(cascade, worldPosition, normal);
+    let start = select(0.0, frame.shadowSplits[max(cascade, 1u) - 1u], cascade > 0u);
+    let end = frame.shadowSplits[cascade];
+    let range = max((end - start) * frame.shadowExtra.x, 1e-4);
+    let f = saturate((viewDepth - (end - range)) / range);
+    if (f > 0.0) {
+        var next = 1.0;
+        if (cascade + 1u < count) {
+            next = cascadeShadow(cascade + 1u, worldPosition, normal);
+        }
+        visibility = mix(visibility, next, f);
+    }
+    return mix(1.0, visibility, frame.shadowExtra.y);
 }
 
 @fragment
-fn fsMain(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
+fn fsMain(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> FragmentOut {
     let kind = material.flags.x;
     let switches = material.flags.z;
 
@@ -254,10 +314,15 @@ fn fsMain(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(
         var directDiffuse = vec3f(0.0);
         var directSpecular = vec3f(0.0);
         let lightCount = u32(frame.ambient.w);
+        let shadowedLight = u32(frame.shadow.x);
         for (var i = 0u; i < lightCount; i++) {
             let l = frame.directional[i].direction.xyz;
             let dotNL = saturate(dot(n, l));
-            let irradiance = dotNL * frame.directional[i].color.rgb * legacy;
+            var visibility = 1.0;
+            if (i + 1u == shadowedLight && object.params.x > 0.5 && dotNL > 0.0) {
+                visibility = sunShadow(in.worldPosition, geometryNormal, in.viewDepth);
+            }
+            let irradiance = dotNL * frame.directional[i].color.rgb * legacy * visibility;
             let h = normalize(l + viewDir);
             let dotNH = saturate(dot(n, h));
             let dotVH = saturate(dot(l, h));
@@ -321,5 +386,37 @@ fn fsMain(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> @location(
         }
         outgoing = mix(outgoing, frame.fogColor.rgb, fogFactor);
     }
-    return vec4f(outgoing, alpha);
+    var out: FragmentOut;
+    out.color = vec4f(outgoing, alpha);
+    out.motion = motionVector(in.currentClip, in.previousClip);
+    return out;
+}
+
+// Shadow casters: depth only, through the cascade's camera. vsShadow reads the
+// same vertex buffers as vsMain; fsShadow is used only by materials with an
+// alphaTest, whose cut-outs have to cut the shadow too.
+struct ShadowOut {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+};
+
+@vertex
+fn vsShadow(v: VertexIn) -> ShadowOut {
+    let instanceMatrix = mat4x4f(v.instance0, v.instance1, v.instance2, v.instance3);
+    let world = object.model * instanceMatrix * vec4f(v.position, 1.0);
+    var out: ShadowOut;
+    out.position = shadowPass.viewProjection * world;
+    out.uv = mapUv(0u, v.uv, v.uv2);
+    return out;
+}
+
+@fragment
+fn fsShadow(in: ShadowOut) {
+    var alpha = material.color.a;
+    if (hasMap(MAP_COLOR)) {
+        alpha *= textureSample(colorMap, colorSampler, in.uv).a;
+    }
+    if (alpha < material.pbr.z) {
+        discard;
+    }
 }

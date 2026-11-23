@@ -9,6 +9,7 @@
 #include "threepp/materials/MeshStandardMaterial.hpp"
 #include "threepp/materials/SpriteMaterial.hpp"
 #include "threepp/math/Matrix3.hpp"
+#include "threepp/math/Sphere.hpp"
 #include "threepp/objects/Group.hpp"
 #include "threepp/objects/InstancedMesh.hpp"
 #include "threepp/objects/LOD.hpp"
@@ -139,12 +140,14 @@ namespace threepp::webgpu {
 
     }// namespace
 
-    void FrameRenderer::create(Context& context, Pipelines& pipelines, Resources& resources, Environment& environment) {
+    void FrameRenderer::create(Context& context, Pipelines& pipelines, Resources& resources, Environment& environment,
+                               Shadows& shadows) {
         reset();
         context_ = &context;
         pipelines_ = &pipelines;
         resources_ = &resources;
         environment_ = &environment;
+        shadows_ = &shadows;
         wgpu::BufferDescriptor descriptor{};
         descriptor.label = "threepp frame uniforms";
         descriptor.size = sizeof(FrameUniforms);
@@ -156,19 +159,30 @@ namespace threepp::webgpu {
         opaque_.clear();
         transparent_.clear();
         screen_.clear();
+        casters_.clear();
+        for (auto& list: cascadeCasters_) list.clear();
+        shadowPlan_ = ShadowPlan{};
+        shadowDraws_ = 0;
+        shadowLight_ = nullptr;
         materialGroups_.clear();
         spriteGroups_.clear();
         materialOffsets_.clear();
+        transforms_.clear();
+        cameraId_ = ~0u;
+        havePrevious_ = false;
         frameBuffer_ = nullptr;
         frameBindGroup_ = nullptr;
         frameBindingVersion_ = ~0u;
+        shadowBindingVersion_ = ~0u;
         drawBindGroup_ = nullptr;
         spriteDrawBindGroup_ = nullptr;
+        shadowPassBindGroup_ = nullptr;
         ringGeneration_ = ~0u;
         context_ = nullptr;
         pipelines_ = nullptr;
         resources_ = nullptr;
         environment_ = nullptr;
+        shadows_ = nullptr;
         scene_ = nullptr;
     }
 
@@ -184,6 +198,12 @@ namespace threepp::webgpu {
         opaque_.clear();
         transparent_.clear();
         screen_.clear();
+        casters_.clear();
+        for (auto& list: cascadeCasters_) list.clear();
+        shadowPlan_ = ShadowPlan{};
+        shadowDraws_ = 0;
+        shadowLight_ = nullptr;
+        shadowLightSlot_ = 0;
         materialOffsets_.clear();
         uniforms_ = FrameUniforms{};
         directionalCount_ = 0;
@@ -199,15 +219,24 @@ namespace threepp::webgpu {
         remap.set(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.5f, 0.5f, 0, 0, 0, 1);
         Matrix4 projection;
         projection.multiplyMatrices(remap, camera.projectionMatrix);
+        // The temporal resolve's sub-pixel jitter: a clip-space translation,
+        // so it shifts perspective and orthographic images alike.
+        Matrix4 jitter;
+        jitter.set(1, 0, 0, settings.jitter[0], 0, 1, 0, settings.jitter[1], 0, 0, 1, 0, 0, 0, 0, 1);
+        Matrix4 jitteredProjection;
+        jitteredProjection.multiplyMatrices(jitter, projection);
         Matrix4 viewProjection;
-        viewProjection.multiplyMatrices(projection, camera.matrixWorldInverse);
-        Matrix4 inverse(viewProjection);
-        inverse.invert();
+        viewProjection.multiplyMatrices(jitteredProjection, camera.matrixWorldInverse);
+        Matrix4 motionViewProjection;
+        motionViewProjection.multiplyMatrices(projection, camera.matrixWorldInverse);
+        inverseViewProjection_.copy(viewProjection).invert();
         viewMatrix_ = camera.matrixWorldInverse;
         uniforms_.viewProjection = viewProjection.elements;
         uniforms_.view = viewMatrix_.elements;
-        uniforms_.projection = projection.elements;
-        uniforms_.inverseViewProjection = inverse.elements;
+        uniforms_.projection = jitteredProjection.elements;
+        uniforms_.inverseViewProjection = inverseViewProjection_.elements;
+        uniforms_.motionViewProjection = motionViewProjection.elements;
+        uniforms_.cameraMatrix = camera.matrixWorld->elements;
         Vector3 cameraPosition;
         cameraPosition.setFromMatrixPosition(*camera.matrixWorld);
         const bool perspective = camera.projectionMatrix.elements[11] == -1.f;
@@ -218,6 +247,33 @@ namespace threepp::webgpu {
         Matrix4 glViewProjection;
         glViewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         frustum_.setFromProjectionMatrix(glViewProjection);
+
+        // The previous render()'s camera, for motion vectors; a different
+        // camera object starts over with no motion.
+        const auto& e = camera.matrixWorld->elements;
+        Vector3 forward(-e[8], -e[9], -e[10]);
+        forward.normalize();
+        cameraChanged_ = !havePrevious_ || camera.id != cameraId_;
+        if (cameraChanged_) {
+            previousViewProjection_ = motionViewProjection;
+            previousProjection_ = projection;
+            previousPerspective_ = perspective;
+            cameraMoved_ = cameraTurned_ = 0.f;
+        } else {
+            previousViewProjection_ = lastViewProjection_;
+            previousProjection_ = lastProjection_;
+            previousPerspective_ = lastPerspective_;
+            cameraMoved_ = cameraPosition.distanceTo(lastCameraPosition_);
+            cameraTurned_ = std::acos(std::clamp(forward.dot(lastCameraForward_), -1.f, 1.f));
+        }
+        uniforms_.previousViewProjection = previousViewProjection_.elements;
+        cameraId_ = camera.id;
+        havePrevious_ = true;
+        lastViewProjection_ = motionViewProjection;
+        lastProjection_ = projection;
+        lastPerspective_ = perspective;
+        lastCameraPosition_ = cameraPosition;
+        lastCameraForward_ = forward;
 
         if (scene_ && scene_->fog) {
             fog_ = true;
@@ -284,6 +340,10 @@ namespace threepp::webgpu {
             slot.direction = {direction.x, direction.y, direction.z, 0.f};
             slot.color = {light.color.r * light.intensity * scale, light.color.g * light.intensity * scale,
                           light.color.b * light.intensity * scale, 0.f};
+            if (settings_.shadows && !shadowLight_ && light.castShadow && directional->shadow) {
+                shadowLight_ = directional;
+                shadowLightSlot_ = directionalCount_ - 1u;
+            }
         } else if (light.is<AmbientLight>()) {
             uniforms_.ambient[0] += light.color.r * light.intensity;
             uniforms_.ambient[1] += light.color.g * light.intensity;
@@ -329,44 +389,72 @@ namespace threepp::webgpu {
         if (instanced && instanced->count() == 0) return;
         const auto* position = geometry->getAttribute("position");
         if (!position) return;
-        if (mesh.frustumCulled && !frustum_.intersectsObject(mesh)) {
-            for (const auto& material: materials) touchMaterial(material.get());
-            return;
-        }
         if (!geometry->boundingSphere) geometry->computeBoundingSphere();
-        Vector3 center = geometry->boundingSphere ? geometry->boundingSphere->center : Vector3();
-        center.applyMatrix4(*mesh.matrixWorld).applyMatrix4(viewMatrix_);
-        const float z = -center.z;
 
         const auto* index = geometry->getIndex();
         const int total = index ? index->count() : position->count();
-        auto push = [&](Material* material, int start, int count) {
-            if (!material || !material->visible) return;
+        auto makeItem = [&](Material* material, int start, int count, DrawItem& item) {
+            if (!material || !material->visible) return false;
             const int drawStart = std::max(start, geometry->drawRange.start);
             const int drawEnd = std::min({total, start + count, geometry->drawRange.start + geometry->drawRange.count});
-            if (drawEnd <= drawStart) return;
-            DrawItem item;
+            if (drawEnd <= drawStart) return false;
             item.object = &mesh;
             item.mesh = &mesh;
             item.geometry = geometry.get();
             item.material = material;
             item.groupOrder = groupOrder;
             item.renderOrder = mesh.renderOrder;
-            item.z = z;
             item.start = static_cast<std::uint32_t>(drawStart);
             item.count = static_cast<std::uint32_t>(drawEnd - drawStart);
             item.instances = instanced ? static_cast<std::uint32_t>(instanced->count()) : 1u;
-            (material->transparent ? transparent_ : opaque_).push_back(item);
+            return true;
         };
-        if (materials.size() > 1 && !geometry->groups.empty()) {
-            for (const auto& group: geometry->groups) {
-                if (group.materialIndex < materials.size()) {
-                    push(materials[group.materialIndex].get(), group.start, group.count);
+        auto forEachGroup = [&](auto&& visit) {
+            if (materials.size() > 1 && !geometry->groups.empty()) {
+                for (const auto& group: geometry->groups) {
+                    if (group.materialIndex < materials.size()) {
+                        visit(materials[group.materialIndex].get(), group.start, group.count);
+                    }
                 }
+            } else if (!materials.empty()) {
+                visit(materials.front().get(), 0, total);
             }
-        } else if (!materials.empty()) {
-            push(materials.front().get(), 0, total);
+        };
+
+        // Shadow casters whether or not the camera sees them: a mesh behind
+        // the camera can still shadow what it sees. Each cascade culls them
+        // against its own box later.
+        if (settings_.shadows && mesh.castShadow) {
+            Vector3 center;
+            float radius = -1.f;
+            if (!instanced && mesh.frustumCulled && geometry->boundingSphere) {
+                Sphere sphere = *geometry->boundingSphere;
+                sphere.applyMatrix4(*mesh.matrixWorld);
+                center = sphere.center;
+                radius = sphere.radius;
+            }
+            forEachGroup([&](Material* material, int start, int count) {
+                DrawItem item;
+                if (!makeItem(material, start, count, item)) return;
+                item.center = center;
+                item.radius = radius;
+                casters_.push_back(item);
+            });
         }
+
+        if (mesh.frustumCulled && !frustum_.intersectsObject(mesh)) {
+            for (const auto& material: materials) touchMaterial(material.get());
+            return;
+        }
+        Vector3 center = geometry->boundingSphere ? geometry->boundingSphere->center : Vector3();
+        center.applyMatrix4(*mesh.matrixWorld).applyMatrix4(viewMatrix_);
+        const float z = -center.z;
+        forEachGroup([&](Material* material, int start, int count) {
+            DrawItem item;
+            if (!makeItem(material, start, count, item)) return;
+            item.z = z;
+            (material->transparent ? transparent_ : opaque_).push_back(item);
+        });
     }
 
     void FrameRenderer::collectSprite(Sprite& sprite, int groupOrder) {
@@ -451,22 +539,121 @@ namespace threepp::webgpu {
         return cached.group;
     }
 
-    void FrameRenderer::prepareMesh(DrawItem& item) {
+    bool FrameRenderer::prepareGeometry(DrawItem& item) {
+        item.buffers = resources_->geometry(*item.geometry, frame_);
+        if (!item.buffers) return false;
+        const auto available = item.buffers->indexCount ? item.buffers->indexCount : item.buffers->vertexCount;
+        if (item.start >= available) return false;
+        item.count = std::min(item.count, available - item.start);
+        if (auto* instanced = item.mesh->as<InstancedMesh>()) {
+            item.instanceBuffers = resources_->instances(*instanced, frame_);
+            if (!item.instanceBuffers) return false;
+            item.instances = std::min(item.instances, item.instanceBuffers->capacity);
+        }
+        return true;
+    }
+
+    void FrameRenderer::prepareMaterial(DrawItem& item) {
         using namespace material_bits;
+        auto& material = *item.material;
+        // One material block per material and attribute set per render() call;
+        // the attribute set matters because vertex colours, tangents and uv2
+        // switch shading paths.
+        const auto attributeKey = std::make_pair(static_cast<const Material*>(&material), item.buffers->attributes);
+        if (auto it = materialOffsets_.find(attributeKey); it != materialOffsets_.end()) {
+            item.materialOffset = it->second;
+            MaterialUniforms unused{};
+            unused.flags[0] = dynamic_cast<MeshBasicMaterial*>(&material) ? kBasic : kStandard;
+            item.textures = materialTextures(material, unused, *item.geometry);
+            return;
+        }
+        MaterialUniforms uniforms{};
+        const bool basic = dynamic_cast<MeshBasicMaterial*>(&material) != nullptr;
+        const bool standard = dynamic_cast<MeshStandardMaterial*>(&material) != nullptr;
+        if (!basic && !standard) {
+            warnOnce(material.type() + " is drawn as MeshStandardMaterial by the WebGPU backend");
+        }
+        uniforms.flags[0] = basic ? kBasic : kStandard;
+        if (auto* colored = dynamic_cast<MaterialWithColor*>(&material)) {
+            uniforms.color = vec4(colored->color, material.opacity);
+        } else {
+            uniforms.color = {1, 1, 1, material.opacity};
+        }
+        if (auto* emissive = dynamic_cast<MaterialWithEmissive*>(&material); emissive && !basic) {
+            uniforms.emissive = vec4(Color(emissive->emissive).multiplyScalar(emissive->emissiveIntensity));
+        }
+        const auto* rough = dynamic_cast<MaterialWithRoughness*>(&material);
+        const auto* metal = dynamic_cast<MaterialWithMetalness*>(&material);
+        const auto* ao = dynamic_cast<MaterialWithAoMap*>(&material);
+        uniforms.pbr = {rough ? rough->roughness : 1.f, metal ? metal->metalness : 0.f, material.alphaTest,
+                        ao ? ao->aoMapIntensity : 1.f};
+        Vector2 normalScale(1, 1);
+        if (auto* normal = dynamic_cast<MaterialWithNormalMap*>(&material)) {
+            normalScale = normal->normalScale;
+            if (normal->normalMapType != NormalMapType::TangentSpace && normal->normalMap) {
+                warnOnce("object-space normal maps are not supported by the WebGPU backend");
+            }
+        }
+        float envIntensity = 1.f;
+        if (auto* env = dynamic_cast<MaterialWithEnvMap*>(&material)) {
+            envIntensity = env->envMapIntensity;
+            if (env->envMap && (!scene_ || env->envMap != scene_->environment)) {
+                warnOnce("material.envMap is not supported by the WebGPU backend; scene.environment is used");
+            }
+        }
+        uniforms.extra = {normalScale.x, normalScale.y, envIntensity, 0.04f};
+        std::uint32_t switches = 0;
+        if (material.vertexColors && (item.buffers->attributes & HasColor)) switches |= kVertexColors;
+        if (material.fog && fog_) switches |= kFog;
+        if (material.transparent) switches |= kTransparent;
+        if (auto* flat = dynamic_cast<MaterialWithFlatShading*>(&material); flat && flat->flatShading) switches |= kFlat;
+        if (item.buffers->attributes & HasTangent) switches |= kTangents;
+        if (settings_.legacyLights) switches |= kLegacyLights;
+        uniforms.flags[2] = switches;
+        item.textures = materialTextures(material, uniforms, *item.geometry);
+        item.materialOffset = resources_->pushUniform(&uniforms, sizeof(uniforms));
+        materialOffsets_.emplace(attributeKey, item.materialOffset);
+    }
+
+    const Matrix4& FrameRenderer::previousWorld(const Object3D& object) {
+        // Rolled once per render(): an object drawn twice (geometry groups, a
+        // shadow caster) sees the same previous matrix both times. One that
+        // was not drawn in the render() before has no motion.
+        auto [it, inserted] = transforms_.try_emplace(object.id);
+        auto& transform = it->second;
+        if (inserted || transform.frame != frame_) {
+            if (!inserted && transform.frame + 1u == frame_) {
+                transform.previous = transform.current;
+            } else {
+                transform.previous = *object.matrixWorld;
+            }
+            transform.current = *object.matrixWorld;
+            transform.frame = frame_;
+        }
+        return transform.previous;
+    }
+
+    void FrameRenderer::prepareObject(DrawItem& item) {
+        auto& mesh = *item.mesh;
+        ObjectUniforms object{};
+        object.model = mesh.matrixWorld->elements;
+        Matrix3 normal;
+        normal.getNormalMatrix(*mesh.matrixWorld);
+        const auto& n = normal.elements;
+        object.normalMatrix = {n[0], n[1], n[2], 0, n[3], n[4], n[5], 0, n[6], n[7], n[8], 0, 0, 0, 0, 1};
+        object.previousModel = previousWorld(mesh).elements;
+        object.params = {mesh.receiveShadow ? 1.f : 0.f, 0.f, 0.f, 0.f};
+        item.objectOffset = resources_->pushUniform(&object, sizeof(object));
+    }
+
+    void FrameRenderer::prepareMesh(DrawItem& item) {
+        if (!prepareGeometry(item)) return;
         auto& mesh = *item.mesh;
         auto& material = *item.material;
-        item.buffers = resources_->geometry(*item.geometry, frame_);
-        if (!item.buffers) return;
-        const auto available = item.buffers->indexCount ? item.buffers->indexCount : item.buffers->vertexCount;
-        if (item.start >= available) return;
-        item.count = std::min(item.count, available - item.start);
 
         MeshPipelineKey key;
         key.attributes = item.buffers->attributes;
-        if (auto* instanced = mesh.as<InstancedMesh>()) {
-            item.instanceBuffers = resources_->instances(*instanced, frame_);
-            if (!item.instanceBuffers) return;
-            item.instances = std::min(item.instances, item.instanceBuffers->capacity);
+        if (item.instanceBuffers) {
             key.attributes |= HasInstances;
             if (item.instanceBuffers->colors) key.attributes |= HasInstanceColor;
         }
@@ -478,74 +665,36 @@ namespace threepp::webgpu {
         key.depthCompare = material.depthTest ? compareFunction(material.depthFunc) : wgpu::CompareFunction::Always;
         key.colorWrite = material.colorWrite;
         key.blend = blendKey(material);
+        key.writeMotion = !key.blend.enabled && material.depthWrite;
         item.pipeline = pipelines_->mesh(key);
         item.pipelineKey = key.packed();
 
-        // One material block per material and attribute set per render() call;
-        // the attribute set matters because vertex colours, tangents and uv2
-        // switch shading paths.
-        const auto attributeKey = std::make_pair(static_cast<const Material*>(&material), item.buffers->attributes);
-        if (auto it = materialOffsets_.find(attributeKey); it != materialOffsets_.end()) {
-            item.materialOffset = it->second;
-            MaterialUniforms unused{};
-            unused.flags[0] = dynamic_cast<MeshBasicMaterial*>(&material) ? kBasic : kStandard;
-            item.textures = materialTextures(material, unused, *item.geometry);
-        } else {
-            MaterialUniforms uniforms{};
-            const bool basic = dynamic_cast<MeshBasicMaterial*>(&material) != nullptr;
-            const bool standard = dynamic_cast<MeshStandardMaterial*>(&material) != nullptr;
-            if (!basic && !standard) {
-                warnOnce(material.type() + " is drawn as MeshStandardMaterial by the WebGPU backend");
-            }
-            uniforms.flags[0] = basic ? kBasic : kStandard;
-            if (auto* colored = dynamic_cast<MaterialWithColor*>(&material)) {
-                uniforms.color = vec4(colored->color, material.opacity);
-            } else {
-                uniforms.color = {1, 1, 1, material.opacity};
-            }
-            if (auto* emissive = dynamic_cast<MaterialWithEmissive*>(&material); emissive && !basic) {
-                uniforms.emissive = vec4(Color(emissive->emissive).multiplyScalar(emissive->emissiveIntensity));
-            }
-            const auto* rough = dynamic_cast<MaterialWithRoughness*>(&material);
-            const auto* metal = dynamic_cast<MaterialWithMetalness*>(&material);
-            const auto* ao = dynamic_cast<MaterialWithAoMap*>(&material);
-            uniforms.pbr = {rough ? rough->roughness : 1.f, metal ? metal->metalness : 0.f, material.alphaTest,
-                            ao ? ao->aoMapIntensity : 1.f};
-            Vector2 normalScale(1, 1);
-            if (auto* normal = dynamic_cast<MaterialWithNormalMap*>(&material)) {
-                normalScale = normal->normalScale;
-                if (normal->normalMapType != NormalMapType::TangentSpace && normal->normalMap) {
-                    warnOnce("object-space normal maps are not supported by the WebGPU backend");
-                }
-            }
-            float envIntensity = 1.f;
-            if (auto* env = dynamic_cast<MaterialWithEnvMap*>(&material)) {
-                envIntensity = env->envMapIntensity;
-                if (env->envMap && (!scene_ || env->envMap != scene_->environment)) {
-                    warnOnce("material.envMap is not supported by the WebGPU backend; scene.environment is used");
-                }
-            }
-            uniforms.extra = {normalScale.x, normalScale.y, envIntensity, 0.04f};
-            std::uint32_t switches = 0;
-            if (material.vertexColors && (item.buffers->attributes & HasColor)) switches |= kVertexColors;
-            if (material.fog && fog_) switches |= kFog;
-            if (material.transparent) switches |= kTransparent;
-            if (auto* flat = dynamic_cast<MaterialWithFlatShading*>(&material); flat && flat->flatShading) switches |= kFlat;
-            if (item.buffers->attributes & HasTangent) switches |= kTangents;
-            if (settings_.legacyLights) switches |= kLegacyLights;
-            uniforms.flags[2] = switches;
-            item.textures = materialTextures(material, uniforms, *item.geometry);
-            item.materialOffset = resources_->pushUniform(&uniforms, sizeof(uniforms));
-            materialOffsets_.emplace(attributeKey, item.materialOffset);
-        }
+        prepareMaterial(item);
+        prepareObject(item);
+        item.ready = true;
+    }
 
-        ObjectUniforms object{};
-        object.model = mesh.matrixWorld->elements;
-        Matrix3 normal;
-        normal.getNormalMatrix(*mesh.matrixWorld);
-        const auto& n = normal.elements;
-        object.normalMatrix = {n[0], n[1], n[2], 0, n[3], n[4], n[5], 0, n[6], n[7], n[8], 0, 0, 0, 0, 1};
-        item.objectOffset = resources_->pushUniform(&object, sizeof(object));
+    void FrameRenderer::prepareCaster(DrawItem& item) {
+        if (!prepareGeometry(item)) return;
+        auto& mesh = *item.mesh;
+        auto& material = *item.material;
+        ShadowPipelineKey key;
+        key.attributes = item.buffers->attributes;
+        if (item.instanceBuffers) {
+            key.attributes |= HasInstances;
+            if (item.instanceBuffers->colors) key.attributes |= HasInstanceColor;
+        }
+        key.frontFace = mesh.matrixWorld->determinant() < 0 ? wgpu::FrontFace::CW : wgpu::FrontFace::CCW;
+        // three.js WebGLShadowMap: a front-sided material casts from its back
+        // faces, which keeps lit faces from shadowing themselves.
+        key.cull = material.side == Side::Front ? wgpu::CullMode::Front :
+                   material.side == Side::Back  ? wgpu::CullMode::Back :
+                                                  wgpu::CullMode::None;
+        key.alphaTest = material.alphaTest > 0.f;
+        item.pipeline = pipelines_->shadow(key);
+        item.pipelineKey = key.packed();
+        prepareMaterial(item);
+        prepareObject(item);
         item.ready = true;
     }
 
@@ -632,17 +781,51 @@ namespace threepp::webgpu {
         item.ready = true;
     }
 
+    void FrameRenderer::setShadows(const ShadowPlan& plan) {
+        shadowPlan_ = plan;
+        if (plan.cascades == 0 || !shadowLight_) {
+            shadowPlan_.cascades = 0;
+            return;
+        }
+        for (std::uint32_t c = 0; c < plan.cascades; ++c) uniforms_.shadowMatrices[c] = plan.receiver[c];
+        uniforms_.shadowSplits = plan.splits;
+        uniforms_.shadowTexels = plan.texels;
+        uniforms_.shadowBiases = plan.biases;
+        uniforms_.shadow = {static_cast<float>(shadowLightSlot_ + 1u), static_cast<float>(plan.cascades), plan.pcfRadius,
+                            plan.inverseMapSize};
+        uniforms_.shadowExtra = {plan.blend, plan.intensity, plan.normalOffset, 0.f};
+    }
+
     void FrameRenderer::prepare(std::uint64_t frame) {
         frame_ = frame;
         resources_->beginUniforms();
         for (auto& item: opaque_) item.sprite ? prepareSprite(item, false) : prepareMesh(item);
         for (auto& item: transparent_) item.sprite ? prepareSprite(item, false) : prepareMesh(item);
         for (auto& item: screen_) prepareSprite(item, true);
+        if (shadowPlan_.cascades > 0) {
+            for (std::uint32_t index = 0; index < casters_.size(); ++index) {
+                auto& item = casters_[index];
+                bool any = false;
+                for (std::uint32_t c = 0; c < shadowPlan_.cascades; ++c) {
+                    if (shadowPlan_.overlaps(c, item.center, item.radius)) {
+                        cascadeCasters_[c].push_back(index);
+                        any = true;
+                    }
+                }
+                if (any) prepareCaster(item);
+            }
+            for (std::uint32_t c = 0; c < shadowPlan_.cascades; ++c) {
+                ShadowPassUniforms pass{};
+                pass.viewProjection = shadowPlan_.viewProjection[c].elements;
+                shadowPassOffsets_[c] = resources_->pushUniform(&pass, sizeof(pass));
+            }
+        }
         resources_->flushUniforms();
 
         context_->queue.WriteBuffer(frameBuffer_, 0, &uniforms_, sizeof(uniforms_));
-        if (!frameBindGroup_ || frameBindingVersion_ != environment_->bindingVersion()) {
-            std::array<wgpu::BindGroupEntry, 5> entries{};
+        if (!frameBindGroup_ || frameBindingVersion_ != environment_->bindingVersion() ||
+            shadowBindingVersion_ != shadows_->bindingVersion()) {
+            std::array<wgpu::BindGroupEntry, 7> entries{};
             entries[0].binding = 0;
             entries[0].buffer = frameBuffer_;
             entries[0].size = sizeof(FrameUniforms);
@@ -655,6 +838,10 @@ namespace threepp::webgpu {
             entries[4].binding = 4;
             entries[4].buffer = environment_->shBuffer();
             entries[4].size = 9 * 16;
+            entries[5].binding = 5;
+            entries[5].textureView = shadows_->sampledView();
+            entries[6].binding = 6;
+            entries[6].sampler = shadows_->sampler();
             wgpu::BindGroupDescriptor descriptor{};
             descriptor.label = "threepp frame bind group";
             descriptor.layout = pipelines_->frameLayout;
@@ -662,6 +849,7 @@ namespace threepp::webgpu {
             descriptor.entries = entries.data();
             frameBindGroup_ = context_->device.CreateBindGroup(&descriptor);
             frameBindingVersion_ = environment_->bindingVersion();
+            shadowBindingVersion_ = shadows_->bindingVersion();
         }
         if (resources_->uniformBuffer() && ringGeneration_ != resources_->uniformGeneration()) {
             std::array<wgpu::BindGroupEntry, 2> entries{};
@@ -688,6 +876,17 @@ namespace threepp::webgpu {
             spriteDescriptor.entryCount = 1;
             spriteDescriptor.entries = &spriteEntry;
             spriteDrawBindGroup_ = context_->device.CreateBindGroup(&spriteDescriptor);
+
+            wgpu::BindGroupEntry shadowEntry{};
+            shadowEntry.binding = 7;
+            shadowEntry.buffer = resources_->uniformBuffer();
+            shadowEntry.size = sizeof(ShadowPassUniforms);
+            wgpu::BindGroupDescriptor shadowDescriptor{};
+            shadowDescriptor.label = "threepp shadow pass bind group";
+            shadowDescriptor.layout = pipelines_->shadowPassLayout;
+            shadowDescriptor.entryCount = 1;
+            shadowDescriptor.entries = &shadowEntry;
+            shadowPassBindGroup_ = context_->device.CreateBindGroup(&shadowDescriptor);
             ringGeneration_ = resources_->uniformGeneration();
         }
 
@@ -709,22 +908,7 @@ namespace threepp::webgpu {
         }
     }
 
-    void FrameRenderer::drawItem(wgpu::RenderPassEncoder& pass, const DrawItem& item,
-                                 const wgpu::RenderPipeline*& boundPipeline) {
-        if (!item.ready) return;
-        if (!boundPipeline || boundPipeline->Get() != item.pipeline.Get()) {
-            pass.SetPipeline(item.pipeline);
-            boundPipeline = &item.pipeline;
-        }
-        pass.SetBindGroup(1, item.textures);
-        if (item.sprite) {
-            const std::uint32_t offset = item.objectOffset;
-            pass.SetBindGroup(2, spriteDrawBindGroup_, 1, &offset);
-            pass.Draw(6);
-            return;
-        }
-        const std::array<std::uint32_t, 2> offsets{item.objectOffset, item.materialOffset};
-        pass.SetBindGroup(2, drawBindGroup_, offsets.size(), offsets.data());
+    void FrameRenderer::bindGeometry(wgpu::RenderPassEncoder& pass, const DrawItem& item) {
         const auto& buffers = *item.buffers;
         for (std::uint32_t slot = 0; slot < SlotInstance; ++slot) {
             if (buffers.buffers[slot]) {
@@ -752,7 +936,39 @@ namespace threepp::webgpu {
         }
     }
 
-    void FrameRenderer::encodeScene(wgpu::RenderPassEncoder& pass) {
+    void FrameRenderer::drawItem(wgpu::RenderPassEncoder& pass, const DrawItem& item,
+                                 const wgpu::RenderPipeline*& boundPipeline) {
+        if (!item.ready) return;
+        if (!boundPipeline || boundPipeline->Get() != item.pipeline.Get()) {
+            pass.SetPipeline(item.pipeline);
+            boundPipeline = &item.pipeline;
+        }
+        pass.SetBindGroup(1, item.textures);
+        if (item.sprite) {
+            const std::uint32_t offset = item.objectOffset;
+            pass.SetBindGroup(2, spriteDrawBindGroup_, 1, &offset);
+            pass.Draw(6);
+            return;
+        }
+        const std::array<std::uint32_t, 2> offsets{item.objectOffset, item.materialOffset};
+        pass.SetBindGroup(2, drawBindGroup_, offsets.size(), offsets.data());
+        bindGeometry(pass, item);
+    }
+
+    void FrameRenderer::encodeShadow(wgpu::RenderPassEncoder& pass, std::uint32_t cascade) {
+        if (cascade >= shadowPlan_.cascades) return;
+        const std::uint32_t offset = shadowPassOffsets_[cascade];
+        pass.SetBindGroup(0, shadowPassBindGroup_, 1, &offset);
+        const wgpu::RenderPipeline* boundPipeline = nullptr;
+        for (const auto index: cascadeCasters_[cascade]) {
+            const auto& item = casters_[index];
+            if (!item.ready) continue;
+            drawItem(pass, item, boundPipeline);
+            ++shadowDraws_;
+        }
+    }
+
+    void FrameRenderer::encodeOpaque(wgpu::RenderPassEncoder& pass) {
         pass.SetBindGroup(0, frameBindGroup_);
         const wgpu::RenderPipeline* boundPipeline = nullptr;
         for (const auto& item: opaque_) drawItem(pass, item, boundPipeline);
@@ -760,8 +976,12 @@ namespace threepp::webgpu {
             pass.SetPipeline(pipelines_->sky());
             pass.SetBindGroup(1, environment_->skyBindGroup());
             pass.Draw(3);
-            boundPipeline = nullptr;
         }
+    }
+
+    void FrameRenderer::encodeTransparent(wgpu::RenderPassEncoder& pass) {
+        pass.SetBindGroup(0, frameBindGroup_);
+        const wgpu::RenderPipeline* boundPipeline = nullptr;
         for (const auto& item: transparent_) drawItem(pass, item, boundPipeline);
     }
 
@@ -775,6 +995,9 @@ namespace threepp::webgpu {
         auto stale = [frame](const auto& item) { return item.second.lastUsed + Resources::kEvictAfterFrames < frame; };
         std::erase_if(materialGroups_, stale);
         std::erase_if(spriteGroups_, stale);
+        // An object not drawn for a while has no motion when it comes back,
+        // so its entry can go.
+        std::erase_if(transforms_, [frame](const auto& item) { return item.second.frame + 4u < frame; });
     }
 
 }// namespace threepp::webgpu

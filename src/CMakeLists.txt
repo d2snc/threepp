@@ -771,8 +771,11 @@ if (THREEPP_WITH_WEBGPU)
             "threepp/renderers/webgpu/WebGPUEnvironment.hpp"
             "threepp/renderers/webgpu/WebGPUFrame.hpp"
             "threepp/renderers/webgpu/WebGPUPipelines.hpp"
+            "threepp/renderers/webgpu/WebGPURain.hpp"
             "threepp/renderers/webgpu/WebGPUResources.hpp"
             "threepp/renderers/webgpu/WebGPUSensors.hpp"
+            "threepp/renderers/webgpu/WebGPUShadows.hpp"
+            "threepp/renderers/webgpu/WebGPUTemporal.hpp"
             "threepp/renderers/webgpu/WebGPUUniforms.hpp"
     )
     list(APPEND sources
@@ -780,9 +783,11 @@ if (THREEPP_WITH_WEBGPU)
             "threepp/renderers/webgpu/WebGPUEnvironment.cpp"
             "threepp/renderers/webgpu/WebGPUFrame.cpp"
             "threepp/renderers/webgpu/WebGPUPipelines.cpp"
+            "threepp/renderers/webgpu/WebGPURain.cpp"
             "threepp/renderers/webgpu/WebGPURenderer.cpp"
             "threepp/renderers/webgpu/WebGPUResources.cpp"
             "threepp/renderers/webgpu/WebGPUSensors.cpp"
+            "threepp/renderers/webgpu/WebGPUShadows.cpp"
     )
 endif ()
 
@@ -1064,7 +1069,8 @@ if (THREEPP_WITH_WEBGPU)
     # The WGSL of the WebGPU backend, embedded the same way: one custom command
     # per file, so editing a .wgsl re-embeds it on the next build.
     set(webgpuShaderNames
-            brdf_lut common env_prefilter env_sh frame mesh mipmap present sensor_bvh sky sprite)
+            brdf_lut common env_prefilter env_sh frame mesh mipmap present rain_medium rain_streaks sensor_bvh sky
+            sprite taa_resolve)
     foreach (shaderName ${webgpuShaderNames})
         set(wgslIn "${CMAKE_CURRENT_SOURCE_DIR}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl")
         set(wgslOut "${generatedSourcesDir}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl.hpp")

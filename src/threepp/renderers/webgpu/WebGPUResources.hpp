@@ -37,11 +37,16 @@ namespace threepp::webgpu {
     };
 
     struct InstanceBuffers {
+        // Per instance, this render()'s matrix and the previous one's (128
+        // bytes), for the motion vectors of instances that move.
         wgpu::Buffer matrices;
         wgpu::Buffer colors;
+        std::vector<float> current;// the matrices last uploaded, to become "previous"
         unsigned matrixVersion = ~0u;
         unsigned colorVersion = ~0u;
         std::uint32_t capacity = 0;
+        std::uint64_t changedFrame = 0;// the frame the matrices last changed in
+        bool previousDiffers = false;  // the uploaded previous half is not the current one
         std::uint64_t lastUsed = 0;
     };
 
@@ -95,10 +100,11 @@ namespace threepp::webgpu {
         // know to be rebuilt.
         [[nodiscard]] unsigned uniformGeneration() const { return ringGeneration_; }
 
-        // Zero-stride constants for attributes a geometry lacks: an identity
-        // instance matrix at 0, white at kOnesOffset, zeros at kZerosOffset.
-        static constexpr std::uint64_t kOnesOffset = 64;
-        static constexpr std::uint64_t kZerosOffset = 80;
+        // Zero-stride constants for attributes a geometry lacks: identity
+        // instance matrices (current and previous) at 0, white at
+        // kOnesOffset, zeros at kZerosOffset.
+        static constexpr std::uint64_t kOnesOffset = 128;
+        static constexpr std::uint64_t kZerosOffset = 144;
         wgpu::Buffer defaults;
         wgpu::TextureView whiteView;
         wgpu::Sampler defaultSampler;

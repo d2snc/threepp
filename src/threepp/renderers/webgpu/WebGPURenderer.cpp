@@ -8,12 +8,16 @@
 #include "WebGPUEnvironment.hpp"
 #include "WebGPUFrame.hpp"
 #include "WebGPUPipelines.hpp"
+#include "WebGPURain.hpp"
 #include "WebGPUResources.hpp"
 #include "WebGPUSensors.hpp"
+#include "WebGPUShadows.hpp"
+#include "WebGPUTemporal.hpp"
 #include "WebGPUUniforms.hpp"
 
 #include "threepp/cameras/Camera.hpp"
 #include "threepp/core/Object3D.hpp"
+#include "threepp/lights/DirectionalLight.hpp"
 #include "threepp/scenes/Scene.hpp"
 
 #include "stb_image_write.h"
@@ -29,6 +33,16 @@
 namespace threepp {
 
     namespace {
+
+        // The temporal resolve: the current frame's share of each output pixel
+        // (the history keeps the rest), how far a reprojected depth may differ
+        // from what the previous frame stored before the history is treated as
+        // another surface (relative), and the camera jump in one render() that
+        // counts as a cut (metres, radians).
+        constexpr float kCurrentWeight = 0.1f;
+        constexpr float kDepthTolerance = 0.1f;
+        constexpr float kCutDistance = 50.f;
+        constexpr float kCutAngle = 0.785398f;
 
         EM_JS(int, offscreenRequested, (), {
             const value = new URLSearchParams(location.search).get('offscreen');
@@ -121,6 +135,8 @@ namespace threepp {
         webgpu::Resources resources;
         webgpu::Environment environment;
         webgpu::Sensors sensors;
+        webgpu::Shadows shadows;
+        webgpu::RainRenderer rainRenderer;
         webgpu::FrameRenderer frame;
 
         WindowSize logicalSize{1, 1};
@@ -142,13 +158,43 @@ namespace threepp {
         std::uint64_t lastRecoveryFrame = 0;
         std::uint64_t frameNumber = 0;
 
+        // Shadows, rain and the overlay as the application set them.
+        ShadowSettings shadowSettings;
+        WebGPURain rain;
+        std::function<void(void*)> overlay;
+
+        // The temporal resolve. The scene depth and the history alternate
+        // between two textures each: a frame writes one and reads the
+        // previous frame's from the other.
+        bool temporalEnabled = true;
+        float sharpness = 0.25f;
+        bool historyResetRequested = true;
+        bool historyValid = false;
+        std::uint64_t historyResets = 0;
+        std::uint32_t jitterIndex = 0;
+        unsigned parity = 0;
+        Color historyClear{0x000000};
+        float historyClearAlpha = -1.f;
+        webgpu::RenderScaleController controller;
+
+        // What the last render() did, for info().
+        unsigned lastShadowCascades = 0;
+        std::size_t lastShadowDraws = 0;
+        bool lastTemporal = false;
+
         std::uint32_t outputWidth = 0, outputHeight = 0;
         std::uint32_t internalWidth = 0, internalHeight = 0;
         unsigned targetGeneration = ~0u;
-        wgpu::Texture sceneColor, sceneDepth, output;
-        wgpu::TextureView sceneColorView, sceneDepthView, outputView;
+        wgpu::Texture sceneColor, sceneMotion, output;
+        wgpu::TextureView sceneColorView, sceneMotionView, outputView;
+        std::array<wgpu::Texture, 2> sceneDepth, history;
+        std::array<wgpu::TextureView, 2> sceneDepthView, historyView;
         wgpu::Buffer presentBuffer;
-        wgpu::BindGroup presentBindGroup;
+        wgpu::Buffer temporalBuffer;
+        // [0]: the scene colour, [1] and [2]: history 0 and 1.
+        std::array<wgpu::BindGroup, 3> presentBindGroups;
+        // [p]: the resolve of a frame with parity p.
+        std::array<wgpu::BindGroup, 2> temporalBindGroups;
         wgpu::Sampler presentSampler;
         bool hasFrame = false;
         std::vector<CaptureCallback> pendingCaptures;
@@ -194,7 +240,9 @@ namespace threepp {
             resources.create(context, pipelines);
             environment.create(context, pipelines, resources);
             sensors.create(context, pipelines);
-            frame.create(context, pipelines, resources, environment);
+            shadows.create(context);
+            rainRenderer.create(context, pipelines);
+            frame.create(context, pipelines, resources, environment, shadows);
 
             wgpu::SamplerDescriptor sampler{};
             sampler.label = "threepp present sampler";
@@ -206,7 +254,11 @@ namespace threepp {
             buffer.size = sizeof(webgpu::PresentUniforms);
             buffer.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
             presentBuffer = context.device.CreateBuffer(&buffer);
+            buffer.label = "threepp temporal resolve parameters";
+            buffer.size = sizeof(webgpu::TemporalUniforms);
+            temporalBuffer = context.device.CreateBuffer(&buffer);
             targetGeneration = ~0u;
+            historyValid = false;
             readyStatus = "WebGPU ready (" + context.adapterName + (offscreen ? ", offscreen" : "") + ")";
             status = readyStatus;
             return {};
@@ -214,17 +266,26 @@ namespace threepp {
 
         void dropDeviceObjects() {
             frame.reset();
+            rainRenderer.reset();
+            shadows.reset();
             sensors.reset();
             environment.reset();
             resources.reset();
             pipelines.reset();
-            sceneColor = sceneDepth = output = nullptr;
-            sceneColorView = sceneDepthView = outputView = nullptr;
+            sceneColor = sceneMotion = output = nullptr;
+            sceneColorView = sceneMotionView = outputView = nullptr;
+            sceneDepth = {};
+            sceneDepthView = {};
+            history = {};
+            historyView = {};
             presentBuffer = nullptr;
-            presentBindGroup = nullptr;
+            temporalBuffer = nullptr;
+            presentBindGroups = {};
+            temporalBindGroups = {};
             presentSampler = nullptr;
             outputWidth = outputHeight = internalWidth = internalHeight = 0;
             hasFrame = false;
+            historyValid = false;
         }
 
         // One re-initialisation per loss: a new adapter and device, every cache
@@ -271,6 +332,33 @@ namespace threepp {
             }
         }
 
+        wgpu::Texture makeTexture(const char* label, std::uint32_t width, std::uint32_t height,
+                                  wgpu::TextureFormat format, wgpu::TextureUsage usage) const {
+            wgpu::TextureDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.size = {width, height, 1};
+            descriptor.format = format;
+            descriptor.usage = usage;
+            return context.device.CreateTexture(&descriptor);
+        }
+
+        wgpu::BindGroup presentGroup(const wgpu::TextureView& source) const {
+            std::array<wgpu::BindGroupEntry, 3> entries{};
+            entries[0].binding = 0;
+            entries[0].textureView = source;
+            entries[1].binding = 1;
+            entries[1].sampler = presentSampler;
+            entries[2].binding = 2;
+            entries[2].buffer = presentBuffer;
+            entries[2].size = sizeof(webgpu::PresentUniforms);
+            wgpu::BindGroupDescriptor group{};
+            group.label = "threepp present bind group";
+            group.layout = pipelines.presentLayout;
+            group.entryCount = entries.size();
+            group.entries = entries.data();
+            return context.device.CreateBindGroup(&group);
+        }
+
         void ensureTargets() {
             const auto size = canvas.size();
             if (size.width() > 0 && size.height() > 0) logicalSize = size;
@@ -286,54 +374,66 @@ namespace threepp {
             const bool internalChanged = !sameDevice || iw != internalWidth || ih != internalHeight;
             if (!outputChanged && !internalChanged) return;
 
+            using Usage = wgpu::TextureUsage;
             if (outputChanged) {
                 context.configureSurface(ow, oh);
-                wgpu::TextureDescriptor descriptor{};
-                descriptor.label = "threepp output image";
-                descriptor.size = {ow, oh, 1};
-                descriptor.format = context.surfaceFormat;
-                descriptor.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc |
-                                   wgpu::TextureUsage::TextureBinding;
-                output = context.device.CreateTexture(&descriptor);
+                output = makeTexture("threepp output image", ow, oh, context.surfaceFormat,
+                                     Usage::RenderAttachment | Usage::CopySrc | Usage::TextureBinding);
                 outputView = output.CreateView();
+                for (std::size_t i = 0; i < 2; ++i) {
+                    history[i] = makeTexture("threepp temporal history", ow, oh, webgpu::kSceneColorFormat,
+                                             Usage::RenderAttachment | Usage::TextureBinding);
+                    historyView[i] = history[i].CreateView();
+                }
                 outputWidth = ow;
                 outputHeight = oh;
                 hasFrame = false;
             }
             if (internalChanged) {
-                wgpu::TextureDescriptor color{};
-                color.label = "threepp HDR scene colour";
-                color.size = {iw, ih, 1};
-                color.format = webgpu::kSceneColorFormat;
-                color.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
-                sceneColor = context.device.CreateTexture(&color);
+                sceneColor = makeTexture("threepp HDR scene colour", iw, ih, webgpu::kSceneColorFormat,
+                                         Usage::RenderAttachment | Usage::TextureBinding);
                 sceneColorView = sceneColor.CreateView();
-                wgpu::TextureDescriptor depth{};
-                depth.label = "threepp scene depth";
-                depth.size = {iw, ih, 1};
-                depth.format = webgpu::kSceneDepthFormat;
-                depth.usage = wgpu::TextureUsage::RenderAttachment;
-                sceneDepth = context.device.CreateTexture(&depth);
-                sceneDepthView = sceneDepth.CreateView();
+                sceneMotion = makeTexture("threepp scene motion", iw, ih, webgpu::kMotionFormat,
+                                          Usage::RenderAttachment | Usage::TextureBinding);
+                sceneMotionView = sceneMotion.CreateView();
+                for (std::size_t i = 0; i < 2; ++i) {
+                    sceneDepth[i] = makeTexture("threepp scene depth", iw, ih, webgpu::kSceneDepthFormat,
+                                                Usage::RenderAttachment | Usage::TextureBinding);
+                    sceneDepthView[i] = sceneDepth[i].CreateView();
+                }
                 internalWidth = iw;
                 internalHeight = ih;
                 clearColorPending = clearDepthPending = true;
-
-                std::array<wgpu::BindGroupEntry, 3> entries{};
+            }
+            presentBindGroups[0] = presentGroup(sceneColorView);
+            presentBindGroups[1] = presentGroup(historyView[0]);
+            presentBindGroups[2] = presentGroup(historyView[1]);
+            for (std::size_t p = 0; p < 2; ++p) {
+                std::array<wgpu::BindGroupEntry, 7> entries{};
                 entries[0].binding = 0;
                 entries[0].textureView = sceneColorView;
                 entries[1].binding = 1;
-                entries[1].sampler = presentSampler;
+                entries[1].textureView = sceneDepthView[p];
                 entries[2].binding = 2;
-                entries[2].buffer = presentBuffer;
-                entries[2].size = sizeof(webgpu::PresentUniforms);
+                entries[2].textureView = sceneMotionView;
+                entries[3].binding = 3;
+                entries[3].textureView = historyView[p ^ 1u];
+                entries[4].binding = 4;
+                entries[4].textureView = sceneDepthView[p ^ 1u];
+                entries[5].binding = 5;
+                entries[5].sampler = presentSampler;
+                entries[6].binding = 6;
+                entries[6].buffer = temporalBuffer;
+                entries[6].size = sizeof(webgpu::TemporalUniforms);
                 wgpu::BindGroupDescriptor group{};
-                group.label = "threepp present bind group";
-                group.layout = pipelines.presentLayout;
+                group.label = "threepp temporal resolve bind group";
+                group.layout = pipelines.temporalLayout;
                 group.entryCount = entries.size();
                 group.entries = entries.data();
-                presentBindGroup = context.device.CreateBindGroup(&group);
+                temporalBindGroups[p] = context.device.CreateBindGroup(&group);
             }
+            // New targets hold no history.
+            historyValid = false;
             targetGeneration = context.generation;
         }
 
@@ -348,6 +448,18 @@ namespace threepp {
             const float y = std::clamp(top * sy, 0.f, static_cast<float>(internalHeight));
             const float h = std::clamp(rect.w * sy, 0.f, static_cast<float>(internalHeight) - y);
             return {x, y, w, h};
+        }
+
+        void applyViewport(wgpu::RenderPassEncoder& pass) const {
+            if (viewport) {
+                const auto v = toInternal(*viewport);
+                pass.SetViewport(v[0], v[1], std::max(v[2], 1.f), std::max(v[3], 1.f), 0.f, 1.f);
+            }
+            if (scissorEnabled && scissor) {
+                const auto s = toInternal(*scissor);
+                pass.SetScissorRect(static_cast<std::uint32_t>(s[0]), static_cast<std::uint32_t>(s[1]),
+                                    static_cast<std::uint32_t>(s[2]), static_cast<std::uint32_t>(s[3]));
+            }
         }
 
         Readback encodeReadback(wgpu::CommandEncoder& encoder) const {
@@ -372,6 +484,62 @@ namespace threepp {
             return readback;
         }
 
+        // A scene pass over the colour and motion targets and the depth of
+        // this frame's parity. Only the first pass of a frame clears.
+        wgpu::RenderPassEncoder beginScenePass(wgpu::CommandEncoder& encoder, const char* label, bool clearColor,
+                                               bool clearDepth, const Color& clear) const {
+            std::array<wgpu::RenderPassColorAttachment, 2> colors{};
+            // The clear writes alpha 0: present.wgsl reads alpha as coverage.
+            colors[0].view = sceneColorView;
+            colors[0].loadOp = clearColor ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+            colors[0].storeOp = wgpu::StoreOp::Store;
+            colors[0].clearValue = {clear.r, clear.g, clear.b, 0.0};
+            colors[1].view = sceneMotionView;
+            colors[1].loadOp = clearColor ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+            colors[1].storeOp = wgpu::StoreOp::Store;
+            colors[1].clearValue = {0.0, 0.0, 0.0, 0.0};
+            wgpu::RenderPassDepthStencilAttachment depth{};
+            depth.view = sceneDepthView[parity];
+            depth.depthLoadOp = clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+            depth.depthStoreOp = wgpu::StoreOp::Store;
+            depth.depthClearValue = 1.f;
+            wgpu::RenderPassDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.colorAttachmentCount = colors.size();
+            descriptor.colorAttachments = colors.data();
+            descriptor.depthStencilAttachment = &depth;
+            auto pass = encoder.BeginRenderPass(&descriptor);
+            applyViewport(pass);
+            return pass;
+        }
+
+        // The scene colour alone, for the rain passes; with the depth attached
+        // read-only when the pass depth-tests (the streaks).
+        wgpu::RenderPassEncoder beginColorPass(wgpu::CommandEncoder& encoder, const char* label,
+                                               bool readOnlyDepth) const {
+            wgpu::RenderPassColorAttachment color{};
+            color.view = sceneColorView;
+            color.loadOp = wgpu::LoadOp::Load;
+            color.storeOp = wgpu::StoreOp::Store;
+            wgpu::RenderPassDepthStencilAttachment depth{};
+            depth.view = sceneDepthView[parity];
+            depth.depthReadOnly = true;
+            // Emdawnwebgpu represents an unspecified clear value with NaN.
+            // JavaScript's WebGPU dictionary conversion rejects that value
+            // even though this read-only attachment never clears, so provide
+            // a finite sentinel while leaving both load/store operations
+            // undefined as required for a read-only depth attachment.
+            depth.depthClearValue = 1.f;
+            wgpu::RenderPassDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.colorAttachmentCount = 1;
+            descriptor.colorAttachments = &color;
+            descriptor.depthStencilAttachment = readOnlyDepth ? &depth : nullptr;
+            auto pass = encoder.BeginRenderPass(&descriptor);
+            applyViewport(pass);
+            return pass;
+        }
+
         void render(Object3D& scene, Camera& camera) {
             if (disposed) return;
             if (context.lost() && !recover()) return;
@@ -382,7 +550,20 @@ namespace threepp {
             if (!asScene || asScene->autoUpdate) scene.updateMatrixWorld();
             camera.updateMatrixWorld();
             sensors.update(scene, frameNumber);
+
+            const float previousScale = scale;
+            scale = controller.update(emscripten_get_now(), scale);
             ensureTargets();
+
+            // The temporal resolve needs whole frames: one render() that clears
+            // and covers the full target. Anything else (a viewport, a scissor,
+            // drawing over what is there) is presented directly, and the
+            // history starts over afterwards.
+            const bool backgroundClear = asScene && asScene->background.isColor();
+            const bool clearColorNow = (self.autoClear && self.autoClearColor) || clearColorPending || backgroundClear;
+            const bool clearDepthNow = (self.autoClear && self.autoClearDepth) || clearDepthPending || backgroundClear;
+            const bool temporal = temporalEnabled && clearColorNow && clearDepthNow && !viewport &&
+                                  !(scissorEnabled && scissor);
 
             webgpu::FrameSettings settings;
             settings.internalWidth = internalWidth;
@@ -395,55 +576,135 @@ namespace threepp {
             settings.srgbOutput = self.outputColorSpace == ColorSpace::sRGB;
             settings.legacyLights = self.useLegacyLights;
             settings.sortObjects = self.sortObjects;
+            settings.shadows = self.shadowMap().enabled;
+            std::array<float, 2> jitter{0.f, 0.f};
+            if (temporal) {
+                parity ^= 1u;
+                jitter = webgpu::haltonJitter(jitterIndex++);
+                // Pixels (x right, y down) to a clip-space offset (y up).
+                settings.jitter = {2.f * jitter[0] / static_cast<float>(internalWidth),
+                                   -2.f * jitter[1] / static_cast<float>(internalHeight)};
+            }
             frame.collect(scene, camera, settings, frameNumber);
+
+            lastShadowCascades = 0;
+            if (auto* sun = frame.shadowLight()) {
+                webgpu::ShadowConfig config;
+                config.cascades = shadowSettings.cascades;
+                const auto lightMapSize = sun->shadow ? static_cast<unsigned>(sun->shadow->mapSize.x) : 2048u;
+                config.mapSize = shadowSettings.mapSize > 0 ? shadowSettings.mapSize : std::max(lightMapSize, 64u);
+                config.distance = shadowSettings.distance;
+                config.splitLambda = std::clamp(shadowSettings.splitLambda, 0.f, 1.f);
+                config.blend = shadowSettings.cascadeBlend;
+                const auto plan = shadows.plan(camera, *sun, config);
+                frame.setShadows(plan);
+                lastShadowCascades = plan.cascades;
+            }
             frame.prepare(frameNumber);
+            Vector3 cameraPosition;
+            cameraPosition.setFromMatrixPosition(*camera.matrixWorld);
+            rainRenderer.prepare(rain, cameraPosition, frameNumber);
 
             Color effectiveClear = clearColor;
-            const bool backgroundClear = frame.backgroundColor(effectiveClear);
-            const bool clearColorNow = (self.autoClear && self.autoClearColor) || clearColorPending || backgroundClear;
-            const bool clearDepthNow = (self.autoClear && self.autoClearDepth) || clearDepthPending || backgroundClear;
+            // scene.background as a Color replaces the clear colour (forced clear).
+            static_cast<void>(frame.backgroundColor(effectiveClear));
+            const float effectiveAlpha = backgroundClear ? 1.f : std::clamp(clearAlpha, 0.f, 1.f);
+
+            // Whatever makes the history describe a different picture: new
+            // targets, another render scale, another camera or a jump of it,
+            // another clear colour, a frame drawn without the resolve, or the
+            // application's word.
+            const bool resetHistory = historyResetRequested || !historyValid || scale != previousScale ||
+                                      frame.cameraChanged() || frame.cameraMoved() > kCutDistance ||
+                                      frame.cameraTurned() > kCutAngle || !effectiveClear.equals(historyClear) ||
+                                      effectiveAlpha != historyClearAlpha;
+            if (temporal && resetHistory) ++historyResets;
+            historyResetRequested = false;
+            historyClear.copy(effectiveClear);
+            historyClearAlpha = effectiveAlpha;
 
             webgpu::PresentUniforms present{};
-            const float effectiveAlpha = backgroundClear ? 1.f : std::clamp(clearAlpha, 0.f, 1.f);
             present.clearColor = {effectiveClear.r, effectiveClear.g, effectiveClear.b, effectiveAlpha};
             present.mode = {settings.toneMapping, settings.srgbOutput ? 1u : 0u, 0u, 0u};
-            present.params = {settings.exposure, 0.f, 0.f, 0.f};
+            present.params = {settings.exposure, std::clamp(sharpness, 0.f, 1.f), 0.f, 0.f};
             context.queue.WriteBuffer(presentBuffer, 0, &present, sizeof(present));
+
+            if (temporal) {
+                webgpu::TemporalUniforms uniforms{};
+                uniforms.inverseViewProjection = frame.inverseViewProjection().elements;
+                uniforms.previousViewProjection = frame.previousViewProjection().elements;
+                uniforms.jitter = {jitter[0], jitter[1], 0.f, 0.f};
+                uniforms.sizes = {static_cast<float>(internalWidth), static_cast<float>(internalHeight),
+                                  static_cast<float>(outputWidth), static_cast<float>(outputHeight)};
+                uniforms.params = {kCurrentWeight, resetHistory ? 1.f : 0.f, kDepthTolerance, 0.f};
+                const auto& p = frame.previousProjection().elements;
+                uniforms.depth = {p[10], p[14], frame.previousPerspective() ? 1.f : 0.f, 0.f};
+                context.queue.WriteBuffer(temporalBuffer, 0, &uniforms, sizeof(uniforms));
+            }
 
             wgpu::CommandEncoderDescriptor encoderDescriptor{};
             encoderDescriptor.label = "threepp frame";
             auto encoder = context.device.CreateCommandEncoder(&encoderDescriptor);
 
-            {
-                // The clear writes alpha 0: present.wgsl reads alpha as coverage.
-                wgpu::RenderPassColorAttachment color{};
-                color.view = sceneColorView;
-                color.loadOp = clearColorNow ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
-                color.storeOp = wgpu::StoreOp::Store;
-                color.clearValue = {effectiveClear.r, effectiveClear.g, effectiveClear.b, 0.0};
+            for (std::uint32_t cascade = 0; cascade < lastShadowCascades; ++cascade) {
                 wgpu::RenderPassDepthStencilAttachment depth{};
-                depth.view = sceneDepthView;
-                depth.depthLoadOp = clearDepthNow ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+                depth.view = shadows.layerView(cascade);
+                depth.depthLoadOp = wgpu::LoadOp::Clear;
                 depth.depthStoreOp = wgpu::StoreOp::Store;
                 depth.depthClearValue = 1.f;
                 wgpu::RenderPassDescriptor descriptor{};
-                descriptor.label = "threepp forward pass";
-                descriptor.colorAttachmentCount = 1;
-                descriptor.colorAttachments = &color;
+                descriptor.label = "threepp shadow cascade";
                 descriptor.depthStencilAttachment = &depth;
                 auto pass = encoder.BeginRenderPass(&descriptor);
-                if (viewport) {
-                    const auto v = toInternal(*viewport);
-                    pass.SetViewport(v[0], v[1], std::max(v[2], 1.f), std::max(v[3], 1.f), 0.f, 1.f);
-                }
-                if (scissorEnabled && scissor) {
-                    const auto s = toInternal(*scissor);
-                    pass.SetScissorRect(static_cast<std::uint32_t>(s[0]), static_cast<std::uint32_t>(s[1]),
-                                        static_cast<std::uint32_t>(s[2]), static_cast<std::uint32_t>(s[3]));
-                }
-                frame.encodeScene(pass);
+                frame.encodeShadow(pass, cascade);
                 pass.End();
             }
+            lastShadowDraws = frame.shadowDrawCount();
+
+            // The scene: one pass, or opaque / medium / transparent when the
+            // rain medium has to see the opaque image first.
+            const bool medium = rainRenderer.cells() > 0;
+            {
+                auto pass = beginScenePass(encoder, "threepp forward pass", clearColorNow, clearDepthNow,
+                                           effectiveClear);
+                frame.encodeOpaque(pass);
+                if (!medium) frame.encodeTransparent(pass);
+                pass.End();
+            }
+            if (medium) {
+                auto pass = beginColorPass(encoder, "threepp rain medium", false);
+                rainRenderer.encodeMedium(pass, frame.frameBindGroup(), sceneDepthView[parity]);
+                pass.End();
+                if (frame.hasTransparent()) {
+                    auto transparentPass = beginScenePass(encoder, "threepp transparent pass", false, false,
+                                                          effectiveClear);
+                    frame.encodeTransparent(transparentPass);
+                    transparentPass.End();
+                }
+            }
+            if (rainRenderer.streaks() > 0) {
+                auto pass = beginColorPass(encoder, "threepp rain streaks", true);
+                rainRenderer.encodeStreaks(pass, frame.frameBindGroup(), sceneDepthView[parity]);
+                pass.End();
+            }
+
+            if (temporal) {
+                wgpu::RenderPassColorAttachment color{};
+                color.view = historyView[parity];
+                color.loadOp = wgpu::LoadOp::Clear;
+                color.storeOp = wgpu::StoreOp::Store;
+                wgpu::RenderPassDescriptor descriptor{};
+                descriptor.label = "threepp temporal resolve";
+                descriptor.colorAttachmentCount = 1;
+                descriptor.colorAttachments = &color;
+                auto pass = encoder.BeginRenderPass(&descriptor);
+                pass.SetPipeline(pipelines.temporal());
+                pass.SetBindGroup(0, temporalBindGroups[parity]);
+                pass.Draw(3);
+                pass.End();
+            }
+            historyValid = temporal;
+            lastTemporal = temporal;
             {
                 wgpu::RenderPassColorAttachment color{};
                 color.view = outputView;
@@ -455,24 +716,25 @@ namespace threepp {
                 descriptor.colorAttachments = &color;
                 auto pass = encoder.BeginRenderPass(&descriptor);
                 pass.SetPipeline(pipelines.present(context.surfaceFormat));
-                pass.SetBindGroup(0, presentBindGroup);
+                pass.SetBindGroup(0, presentBindGroups[temporal ? 1u + parity : 0u]);
                 pass.Draw(3);
                 pass.End();
             }
-            if (frame.hasScreenSprites()) {
-                // Screen-space sprites (HUD panels, labels) at output resolution,
-                // over the tone-mapped image and without depth, as GLRenderer
-                // draws them after the scene.
+            if (frame.hasScreenSprites() || overlay) {
+                // Screen-space sprites (HUD panels, labels) and the overlay
+                // (ImGui) at output resolution, over the tone-mapped image and
+                // without depth, as GLRenderer draws them after the scene.
                 wgpu::RenderPassColorAttachment color{};
                 color.view = outputView;
                 color.loadOp = wgpu::LoadOp::Load;
                 color.storeOp = wgpu::StoreOp::Store;
                 wgpu::RenderPassDescriptor descriptor{};
-                descriptor.label = "threepp screen-space sprites";
+                descriptor.label = "threepp screen-space sprites and overlay";
                 descriptor.colorAttachmentCount = 1;
                 descriptor.colorAttachments = &color;
                 auto pass = encoder.BeginRenderPass(&descriptor);
-                frame.encodeScreen(pass);
+                if (frame.hasScreenSprites()) frame.encodeScreen(pass);
+                if (overlay) overlay(pass.Get());
                 pass.End();
             }
             if (context.presenting) {
@@ -690,8 +952,51 @@ namespace threepp {
         pimpl_->sensors.setObjectInstanceId(object, instanceId);
     }
 
-    void WebGPURenderer::setRenderScale(float scale) { pimpl_->scale = std::clamp(scale, 0.35f, 1.f); }
+    void WebGPURenderer::setRenderScale(float scale) {
+        pimpl_->scale = std::clamp(scale, webgpu::RenderScaleController::kMinScale,
+                                   webgpu::RenderScaleController::kMaxScale);
+    }
+
     float WebGPURenderer::renderScale() const { return pimpl_->scale; }
+
+    void WebGPURenderer::setAutoRenderScale(bool enabled, float targetMs) {
+        pimpl_->controller.enabled = enabled;
+        pimpl_->controller.targetMs = std::max(targetMs, 1.f);
+    }
+
+    bool WebGPURenderer::autoRenderScale() const { return pimpl_->controller.enabled; }
+    float WebGPURenderer::autoRenderScaleTarget() const { return pimpl_->controller.targetMs; }
+    float WebGPURenderer::averageFrameMs() const { return pimpl_->controller.average(); }
+    void WebGPURenderer::setFrameTimeOverride(float ms) { pimpl_->controller.overrideMs = std::max(ms, 0.f); }
+
+    void WebGPURenderer::setTemporalAntialiasing(bool enabled) {
+        if (enabled != pimpl_->temporalEnabled) pimpl_->historyResetRequested = true;
+        pimpl_->temporalEnabled = enabled;
+    }
+
+    bool WebGPURenderer::temporalAntialiasing() const { return pimpl_->temporalEnabled; }
+    void WebGPURenderer::setSharpness(float sharpness) { pimpl_->sharpness = std::clamp(sharpness, 0.f, 1.f); }
+    float WebGPURenderer::sharpness() const { return pimpl_->sharpness; }
+    void WebGPURenderer::resetTemporalHistory() { pimpl_->historyResetRequested = true; }
+
+    void WebGPURenderer::setShadowSettings(const ShadowSettings& settings) {
+        pimpl_->shadowSettings = settings;
+        pimpl_->shadowSettings.cascades = std::clamp(settings.cascades, 1u, 4u);
+    }
+
+    const WebGPURenderer::ShadowSettings& WebGPURenderer::shadowSettings() const { return pimpl_->shadowSettings; }
+
+    void WebGPURenderer::setRain(const WebGPURain& rain) { pimpl_->rain = rain; }
+    const WebGPURain& WebGPURenderer::rain() const { return pimpl_->rain; }
+
+    void WebGPURenderer::setOverlayCallback(std::function<void(void*)> callback) {
+        pimpl_->overlay = std::move(callback);
+    }
+
+    void* WebGPURenderer::nativeDevice() const { return pimpl_->context.device.Get(); }
+    void* WebGPURenderer::nativeQueue() const { return pimpl_->context.queue.Get(); }
+    int WebGPURenderer::outputFormat() const { return static_cast<int>(pimpl_->context.surfaceFormat); }
+    unsigned WebGPURenderer::deviceGeneration() const { return pimpl_->context.generation; }
 
     WindowSize WebGPURenderer::outputSize() const {
         return {static_cast<int>(pimpl_->outputWidth), static_cast<int>(pimpl_->outputHeight)};
@@ -709,6 +1014,12 @@ namespace threepp {
         const auto sensors = pimpl_->sensors.stats();
         info.sensorGeometries = sensors.geometries;
         info.sensorArenaBytes = (static_cast<std::uint64_t>(sensors.arenaNodes) + sensors.arenaTriangles) * 48u;
+        info.shadowCascades = pimpl_->lastShadowCascades;
+        info.shadowDraws = pimpl_->lastShadowDraws;
+        info.temporal = pimpl_->lastTemporal;
+        info.historyResets = pimpl_->historyResets;
+        info.rainCells = pimpl_->rainRenderer.cells();
+        info.rainStreaks = pimpl_->rainRenderer.streaks();
         return info;
     }
 
@@ -723,6 +1034,7 @@ namespace threepp {
         if (!pimpl_ || pimpl_->disposed) return;
         pimpl_->disposed = true;
         pimpl_->pendingCaptures.clear();
+        pimpl_->overlay = nullptr;
         pimpl_->context.destroy();
     }
 

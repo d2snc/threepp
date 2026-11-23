@@ -1,7 +1,8 @@
 // Sprites: world-space billboards into the HDR scene target (lit by nothing,
-// fogged like three.js's sprite shader), and screen-space sprites (HUD panels,
-// TextSprite labels) into the tone-mapped output after the present pass.
-// Prefixed with common.wgsl and frame.wgsl.
+// fogged like three.js's sprite shader, with the camera's motion in the motion
+// target), and screen-space sprites (HUD panels, TextSprite labels) into the
+// tone-mapped output after the present pass. Prefixed with common.wgsl and
+// frame.wgsl.
 
 struct Sprite {
     // World sprites: xyz is the sprite origin in view space. Screen sprites: xy
@@ -24,6 +25,13 @@ struct SpriteOut {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
     @location(1) viewDepth: f32,
+    @location(2) currentClip: vec4f,
+    @location(3) previousClip: vec4f,
+};
+
+struct SpriteFragmentOut {
+    @location(0) color: vec4f,
+    @location(1) motion: vec2f,
 };
 
 @vertex
@@ -48,38 +56,38 @@ fn vsMain(@builtin(vertex_index) index: u32) -> SpriteOut {
         let pixel = sprite.center.xy + rotated;
         out.position = vec4f(pixel / sprite.pivot.zw * 2.0 - vec2f(1.0), 0.0, 1.0);
         out.viewDepth = 0.0;
+        out.currentClip = vec4f(0.0, 0.0, 0.0, 1.0);
+        out.previousClip = vec4f(0.0, 0.0, 0.0, 1.0);
     } else {
         let mv = vec4f(sprite.center.xy + rotated, sprite.center.z, 1.0);
         out.position = frame.projection * mv;
         out.viewDepth = -mv.z;
+        // A billboard turns with the camera; its motion is the camera's
+        // around the point it covers.
+        let world = frame.cameraMatrix * mv;
+        out.currentClip = frame.motionViewProjection * world;
+        out.previousClip = frame.previousViewProjection * world;
     }
     let uv = corner + vec2f(0.5);
     out.uv = vec2f(dot(sprite.transform[0].xyz, vec3f(uv, 1.0)), dot(sprite.transform[1].xyz, vec3f(uv, 1.0)));
     return out;
 }
 
-@fragment
-fn fsMain(in: SpriteOut) -> @location(0) vec4f {
+fn spriteColor(in: SpriteOut) -> vec4f {
     var texel = vec4f(1.0);
     if (sprite.params.y > 0.5) {
         texel = textureSample(spriteMap, spriteSampler, in.uv);
     }
-    var color = sprite.color * texel;
+    let color = sprite.color * texel;
     if (color.a < sprite.params.x) {
         discard;
     }
-    if (sprite.params.w > 0.5) {
-        // Composited over the tone-mapped output: encode here, as the GL
-        // backend's sprite program does when it draws to the screen.
-        var rgb = color.rgb;
-        if (sprite.output.z > 0.5) {
-            rgb = toneMap(rgb, u32(sprite.output.x), sprite.output.w);
-        }
-        if (sprite.output.y > 0.5) {
-            rgb = linearToSrgb(rgb);
-        }
-        return vec4f(rgb, color.a);
-    }
+    return color;
+}
+
+@fragment
+fn fsMain(in: SpriteOut) -> SpriteFragmentOut {
+    var color = spriteColor(in);
     if (sprite.params.z > 0.5) {
         let mode = u32(frame.fogColor.w);
         var fogFactor = 0.0;
@@ -91,5 +99,23 @@ fn fsMain(in: SpriteOut) -> @location(0) vec4f {
         }
         color = vec4f(mix(color.rgb, frame.fogColor.rgb, fogFactor), color.a);
     }
-    return color;
+    var out: SpriteFragmentOut;
+    out.color = color;
+    out.motion = motionVector(in.currentClip, in.previousClip);
+    return out;
+}
+
+// Composited over the tone-mapped output: encode here, as the GL backend's
+// sprite program does when it draws to the screen.
+@fragment
+fn fsScreen(in: SpriteOut) -> @location(0) vec4f {
+    let color = spriteColor(in);
+    var rgb = color.rgb;
+    if (sprite.output.z > 0.5) {
+        rgb = toneMap(rgb, u32(sprite.output.x), sprite.output.w);
+    }
+    if (sprite.output.y > 0.5) {
+        rgb = linearToSrgb(rgb);
+    }
+    return vec4f(rgb, color.a);
 }

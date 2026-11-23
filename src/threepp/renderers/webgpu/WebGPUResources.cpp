@@ -50,9 +50,10 @@ namespace threepp::webgpu {
         pipelines_ = &pipelines;
         ringAlignment_ = std::max<std::uint32_t>(256u, context.limits.minUniformBufferOffsetAlignment);
 
-        std::array<float, 24> constants{};
+        std::array<float, 40> constants{};
         std::copy(kIdentity.begin(), kIdentity.end(), constants.begin());
-        std::fill(constants.begin() + 16, constants.begin() + 20, 1.f);
+        std::copy(kIdentity.begin(), kIdentity.end(), constants.begin() + 16);
+        std::fill(constants.begin() + 32, constants.begin() + 36, 1.f);
         defaults = upload(constants.data(), sizeof(constants), wgpu::BufferUsage::Vertex,
                           "threepp default vertex attributes");
 
@@ -187,17 +188,42 @@ namespace threepp::webgpu {
         auto& entry = instances_[mesh.id];
         entry.lastUsed = frame;
         const auto capacity = static_cast<std::uint32_t>(matrices->count());
-        if (!entry.matrices || entry.matrixVersion != matrices->version || entry.capacity != capacity) {
-            const auto bytes = static_cast<std::uint64_t>(capacity) * 64u;
-            if (entry.matrices && entry.capacity == capacity) {
-                context_->queue.WriteBuffer(entry.matrices, 0, matrices->data(), bytes);
+        // Interleaved current | previous matrix per instance. When the
+        // matrices change, the ones uploaded before become "previous" for one
+        // frame; the frame after, previous is the current again, so a moving
+        // instance that stops shows no motion.
+        auto write = [&](const float* current, const float* previous) {
+            std::vector<float> interleaved(static_cast<std::size_t>(capacity) * 32u);
+            for (std::size_t i = 0; i < capacity; ++i) {
+                std::memcpy(&interleaved[i * 32u], current + i * 16u, 16u * sizeof(float));
+                std::memcpy(&interleaved[i * 32u + 16u], previous + i * 16u, 16u * sizeof(float));
+            }
+            const auto bytes = interleaved.size() * sizeof(float);
+            if (entry.matrices && entry.matrices.GetSize() == std::max<std::uint64_t>(16u, bytes)) {
+                context_->queue.WriteBuffer(entry.matrices, 0, interleaved.data(), bytes);
             } else {
-                entry.matrices = upload(matrices->data(), bytes, wgpu::BufferUsage::Vertex, "threepp instance matrices");
+                entry.matrices = upload(interleaved.data(), bytes, wgpu::BufferUsage::Vertex,
+                                        "threepp instance matrices");
+            }
+        };
+        const auto* data = static_cast<const float*>(matrices->data());
+        const auto floats = static_cast<std::size_t>(capacity) * 16u;
+        if (!entry.matrices || entry.matrixVersion != matrices->version || entry.capacity != capacity) {
+            const bool hadPrevious = entry.matrices && entry.capacity == capacity && entry.current.size() == floats;
+            if (!hadPrevious) {
                 entry.colors = nullptr;
                 entry.colorVersion = ~0u;
             }
+            std::vector<float> next(data, data + floats);
+            write(next.data(), hadPrevious ? entry.current.data() : next.data());
+            entry.previousDiffers = hadPrevious;
+            entry.changedFrame = frame;
+            entry.current = std::move(next);
             entry.matrixVersion = matrices->version;
             entry.capacity = capacity;
+        } else if (entry.previousDiffers && entry.changedFrame != frame) {
+            write(entry.current.data(), entry.current.data());
+            entry.previousDiffers = false;
         }
         if (auto* colors = mesh.instanceColor(); colors && colors->count() >= static_cast<int>(capacity)) {
             if (!entry.colors || entry.colorVersion != colors->version) {
