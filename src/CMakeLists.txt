@@ -765,8 +765,24 @@ if (THREEPP_WITH_WEBGPU)
     list(APPEND publicHeaders
             "threepp/renderers/WebGPURenderer.hpp"
     )
+    list(APPEND privateHeaders
+            "threepp/renderers/webgpu/WebGPUCommon.hpp"
+            "threepp/renderers/webgpu/WebGPUContext.hpp"
+            "threepp/renderers/webgpu/WebGPUEnvironment.hpp"
+            "threepp/renderers/webgpu/WebGPUFrame.hpp"
+            "threepp/renderers/webgpu/WebGPUPipelines.hpp"
+            "threepp/renderers/webgpu/WebGPUResources.hpp"
+            "threepp/renderers/webgpu/WebGPUSensors.hpp"
+            "threepp/renderers/webgpu/WebGPUUniforms.hpp"
+    )
     list(APPEND sources
-            "threepp/renderers/WebGPURenderer.cpp"
+            "threepp/renderers/webgpu/WebGPUContext.cpp"
+            "threepp/renderers/webgpu/WebGPUEnvironment.cpp"
+            "threepp/renderers/webgpu/WebGPUFrame.cpp"
+            "threepp/renderers/webgpu/WebGPUPipelines.cpp"
+            "threepp/renderers/webgpu/WebGPURenderer.cpp"
+            "threepp/renderers/webgpu/WebGPUResources.cpp"
+            "threepp/renderers/webgpu/WebGPUSensors.cpp"
     )
 endif ()
 
@@ -1043,6 +1059,25 @@ list(APPEND sources
 # commands join the build graph — that is what makes editing a .glsl actually
 # rebuild, instead of silently keeping the text embedded at configure time.
 list(APPEND sources ${THREEPP_GENERATED_SHADER_HEADERS})
+
+if (THREEPP_WITH_WEBGPU)
+    # The WGSL of the WebGPU backend, embedded the same way: one custom command
+    # per file, so editing a .wgsl re-embeds it on the next build.
+    set(webgpuShaderNames
+            brdf_lut common env_prefilter env_sh frame mesh mipmap present sensor_bvh sky sprite)
+    foreach (shaderName ${webgpuShaderNames})
+        set(wgslIn "${CMAKE_CURRENT_SOURCE_DIR}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl")
+        set(wgslOut "${generatedSourcesDir}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl.hpp")
+        add_custom_command(
+                OUTPUT "${wgslOut}"
+                COMMAND "${CMAKE_COMMAND}" "-DIN=${wgslIn}" "-DOUT=${wgslOut}" "-DNAME=${shaderName}"
+                        -P "${PROJECT_SOURCE_DIR}/cmake/EmbedWgsl.cmake"
+                DEPENDS "${wgslIn}" "${PROJECT_SOURCE_DIR}/cmake/EmbedWgsl.cmake"
+                COMMENT "Embedding WGSL shader ${shaderName}.wgsl"
+                VERBATIM)
+        list(APPEND sources "${wgslOut}")
+    endforeach ()
+endif ()
 
 add_library(threepp ${sources} ${privateHeaders} ${publicHeadersFull})
 add_library(threepp::threepp ALIAS threepp)
