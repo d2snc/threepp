@@ -12,6 +12,7 @@ if (THREEPP_WITH_WEBGPU)
     # WebGL examples stay in the plain `wasm` preset.
     include(webgpu/AddWebGPUPage.cmake)
     add_subdirectory(webgpu)
+    add_subdirectory("${PROJECT_SOURCE_DIR}/tests/webgpu" "${CMAKE_CURRENT_BINARY_DIR}/webgpu-tests")
 else ()
     add_example(NAME "demo" LINK_IMGUI WEB WEB_EMBED
             "${THREEPP_DATA_DIR}/fonts@data/fonts"
