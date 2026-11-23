@@ -106,6 +106,7 @@ set(publicHeaders
         "threepp/helpers/DepthSensor.hpp"
         "threepp/helpers/EventCameraSensor.hpp"
         "threepp/helpers/LidarModel.hpp"
+        "threepp/helpers/SensorRayTracer.hpp"
         "threepp/helpers/SonarModel.hpp"
         "threepp/helpers/EchoSynthesis.hpp"
         "threepp/helpers/ImagingSonarModel.hpp"
@@ -308,6 +309,7 @@ set(privateHeaders
         "threepp/renderers/common/EnvSunExtract.hpp"
         "threepp/renderers/common/Lights.hpp"
         "threepp/renderers/common/RenderLists.hpp"
+        "threepp/renderers/common/SensorBvh.hpp"
         "threepp/renderers/common/RenderStates.hpp"
         "threepp/renderers/common/RendererCapabilities.hpp"
         "threepp/renderers/common/ShadowConfig.hpp"
@@ -725,6 +727,7 @@ set(sources
         "threepp/renderers/common/Lights.cpp"
         "threepp/renderers/common/WhiteBalance.cpp"
         "threepp/renderers/common/RenderLists.cpp"
+        "threepp/renderers/common/SensorBvh.cpp"
         "threepp/renderers/common/RenderStates.cpp"
         # Pure-CPU BCn encode/decode. Only the Vulkan renderer consumes these,
         # but they have no Vulkan dependency and BC7Encode_test round-trips

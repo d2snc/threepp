@@ -12,7 +12,7 @@
 
 namespace threepp {
 
-    class VulkanRenderer;
+    class SensorRayTracer;
 
     /**
      * A forward-looking multibeam imaging sonar on the Vulkan renderer's ray
@@ -68,13 +68,13 @@ namespace threepp {
         [[nodiscard]] const ImagingSonarSynthesizer& synthesizer() const { return *synth_; }
 
         // One ping from the current pose, blocking on the trace.
-        void ping(VulkanRenderer& renderer, SonarFrame& out);
+        void ping(SensorRayTracer& tracer, SonarFrame& out);
 
-        void pingBegin(VulkanRenderer& renderer);
+        void pingBegin(SensorRayTracer& tracer);
         [[nodiscard]] bool pingFired() const { return handle_ >= 0; }
-        [[nodiscard]] bool pingReady(const VulkanRenderer& renderer) const;
+        [[nodiscard]] bool pingReady(const SensorRayTracer& tracer) const;
         // False when nothing was fired.
-        bool pingCollect(VulkanRenderer& renderer, SonarFrame& out);
+        bool pingCollect(SensorRayTracer& tracer, SonarFrame& out);
 
         /**
          * Take delivery of the trace and fold it on a worker thread, so the frame
@@ -82,7 +82,7 @@ namespace threepp {
          * False when nothing was fired or a fold is still running. The fold reads
          * a copy of model and materials taken here.
          */
-        bool pingCollectAsync(VulkanRenderer& renderer);
+        bool pingCollectAsync(SensorRayTracer& tracer);
         // A fold is running, or its frame is waiting to be taken.
         [[nodiscard]] bool folding() const { return asyncPending_; }
         [[nodiscard]] bool frameReady() const;

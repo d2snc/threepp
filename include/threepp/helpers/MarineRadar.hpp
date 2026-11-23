@@ -11,7 +11,7 @@
 
 namespace threepp {
 
-    class VulkanRenderer;
+    class SensorRayTracer;
 
     /**
      * A rotating marine radar on the Vulkan renderer's ray tracer.
@@ -60,7 +60,7 @@ namespace threepp {
         // Once per frame, after render(). Returns the number of spokes formed.
         // A new range scale (model.rangeBins, minRange or maxRange) rebuilds
         // first, by itself; the other geometry fields wait for rebuild().
-        unsigned update(VulkanRenderer& renderer);
+        unsigned update(SensorRayTracer& tracer);
 
         [[nodiscard]] const RadarPolarImage& image() const { return image_; }
         [[nodiscard]] const std::vector<RadarSpoke>& lastSpokes() const { return lastSpokes_; }
@@ -118,8 +118,8 @@ namespace threepp {
         [[nodiscard]] double turnOffsetAt(double t) const;
         [[nodiscard]] double turnsNow() const;
         [[nodiscard]] std::int64_t slotNow() const;
-        void collect(VulkanRenderer& renderer);
-        void fire(VulkanRenderer& renderer, std::int64_t upTo);
+        void collect(SensorRayTracer& tracer);
+        void fire(SensorRayTracer& tracer, std::int64_t upTo);
     };
 
 }// namespace threepp

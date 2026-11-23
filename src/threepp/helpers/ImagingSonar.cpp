@@ -1,7 +1,7 @@
 #include "threepp/helpers/ImagingSonar.hpp"
+#include "threepp/helpers/SensorRayTracer.hpp"
 
 #include "threepp/math/Matrix4.hpp"
-#include "threepp/renderers/VulkanRenderer.hpp"
 
 using namespace threepp;
 
@@ -57,17 +57,17 @@ void ImagingSonar::resetNoise() {
     pings_ = 0;
 }
 
-void ImagingSonar::ping(VulkanRenderer& renderer, SonarFrame& out) {
-    pingBegin(renderer);
-    if (!pingCollect(renderer, out)) out = SonarFrame{};
+void ImagingSonar::ping(SensorRayTracer& tracer, SonarFrame& out) {
+    pingBegin(tracer);
+    if (!pingCollect(tracer, out)) out = SonarFrame{};
 }
 
-void ImagingSonar::pingBegin(VulkanRenderer& renderer) {
+void ImagingSonar::pingBegin(SensorRayTracer& tracer) {
     // New fan geometry re-bakes the ray table before it is fired.
     if (!sameGeometry(model, built_)) rebuild();
     beginScan();
     syncParams();
-    handle_ = VulkanRenderer::kNoLidarScan;
+    handle_ = SensorRayTracer::kNoScan;
 
     if (!parent) updateMatrixWorld();
     getWorldPosition(origin_);
@@ -84,19 +84,19 @@ void ImagingSonar::pingBegin(VulkanRenderer& renderer) {
         beams_[i].direction = d;
     }
     pingKey_ = echo::combineKeys(model.seed ^ 0x9A11ULL, pings_++);
-    handle_ = renderer.scanLidarBegin(beams_, params);
+    handle_ = tracer.scanLidarBegin(beams_, params);
 }
 
-bool ImagingSonar::pingReady(const VulkanRenderer& renderer) const {
-    return handle_ != VulkanRenderer::kNoLidarScan && renderer.scanLidarReady(handle_);
+bool ImagingSonar::pingReady(const SensorRayTracer& tracer) const {
+    return handle_ != SensorRayTracer::kNoScan && tracer.scanLidarReady(handle_);
 }
 
-bool ImagingSonar::pingCollectAsync(VulkanRenderer& renderer) {
-    if (handle_ == VulkanRenderer::kNoLidarScan || asyncPending_) return false;
+bool ImagingSonar::pingCollectAsync(SensorRayTracer& tracer) {
+    if (handle_ == SensorRayTracer::kNoScan || asyncPending_) return false;
     const int h = handle_;
-    handle_ = VulkanRenderer::kNoLidarScan;
+    handle_ = SensorRayTracer::kNoScan;
     returns_.clear();
-    if (!renderer.scanLidarCollect(h, returns_)) return false;
+    if (!tracer.scanLidarCollect(h, returns_)) return false;
     asyncReturns_ = returns_;
     asyncPending_ = true;
     fold_ = std::async(std::launch::async, [this, m = model, mats = materials, o = origin_, rot = rotation_,
@@ -121,12 +121,12 @@ bool ImagingSonar::takeFrame(SonarFrame& out) {
     return true;
 }
 
-bool ImagingSonar::pingCollect(VulkanRenderer& renderer, SonarFrame& out) {
+bool ImagingSonar::pingCollect(SensorRayTracer& tracer, SonarFrame& out) {
     returns_.clear();
-    if (handle_ == VulkanRenderer::kNoLidarScan) return false;
+    if (handle_ == SensorRayTracer::kNoScan) return false;
     const int h = handle_;
-    handle_ = VulkanRenderer::kNoLidarScan;
-    if (!renderer.scanLidarCollect(h, returns_)) return false;
+    handle_ = SensorRayTracer::kNoScan;
+    if (!tracer.scanLidarCollect(h, returns_)) return false;
     synth_->synthesize(model, materials, returns_, origin_, rotation_, pingKey_, out, threads);
     out.time = lastScanTime();
     return true;

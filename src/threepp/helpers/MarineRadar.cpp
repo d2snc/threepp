@@ -1,7 +1,7 @@
 #include "threepp/helpers/MarineRadar.hpp"
+#include "threepp/helpers/SensorRayTracer.hpp"
 
 #include "threepp/math/Matrix4.hpp"
-#include "threepp/renderers/VulkanRenderer.hpp"
 
 #include <cmath>
 
@@ -78,7 +78,7 @@ float MarineRadar::antennaBearingDeg() const {
     return static_cast<float>(360.0 * (turns - std::floor(turns)));
 }
 
-unsigned MarineRadar::update(VulkanRenderer& renderer) {
+unsigned MarineRadar::update(SensorRayTracer& tracer) {
     // The ring and the picture are laid out by the range scale: a new one
     // (an operator's range switch) rebuilds them before anything is folded.
     // The raw fields are compared, not the image's clamped ones, which a
@@ -113,7 +113,7 @@ unsigned MarineRadar::update(VulkanRenderer& renderer) {
         tracedUpTo_ = nextFire_;
     }
 
-    if (handle_ >= 0 && (renderer.scanLidarReady(handle_) || ++framesWaiting_ > 3)) collect(renderer);
+    if (handle_ >= 0 && (tracer.scanLidarReady(handle_) || ++framesWaiting_ > 3)) collect(tracer);
 
     // A stall of more than a revolution: drop what can no longer be shown.
     if (now - nextSpoke_ > static_cast<std::int64_t>(spokes)) {
@@ -154,11 +154,11 @@ unsigned MarineRadar::update(VulkanRenderer& renderer) {
         ++nextSpoke_;
     }
 
-    if (handle_ < 0) fire(renderer, now + K + 1);
+    if (handle_ < 0) fire(tracer, now + K + 1);
     return static_cast<unsigned>(lastSpokes_.size());
 }
 
-void MarineRadar::fire(VulkanRenderer& renderer, std::int64_t upTo) {
+void MarineRadar::fire(SensorRayTracer& tracer, std::int64_t upTo) {
     if (upTo <= nextFire_) return;
     const auto count = static_cast<unsigned>(std::min<std::int64_t>(upTo - nextFire_, std::max(1u, maxSlotsPerBatch)));
 
@@ -199,7 +199,7 @@ void MarineRadar::fire(VulkanRenderer& renderer, std::int64_t upTo) {
     params.minRange = std::max(0.001f, model.housingRange);// the blind zone is the synthesizer's
     params.maxRange = model.maxRange + static_cast<float>(resp.halfSpan());
 
-    handle_ = renderer.scanLidarBegin(beams_, params);
+    handle_ = tracer.scanLidarBegin(beams_, params);
     if (handle_ >= 0) {
         pendingFirst_ = nextFire_;
         pendingCount_ = count;
@@ -208,12 +208,12 @@ void MarineRadar::fire(VulkanRenderer& renderer, std::int64_t upTo) {
     }
 }
 
-void MarineRadar::collect(VulkanRenderer& renderer) {
+void MarineRadar::collect(SensorRayTracer& tracer) {
     const int h = handle_;
     handle_ = -1;
     ++scansCollected_;
     returns_.clear();
-    if (!renderer.scanLidarCollect(h, returns_)) return;
+    if (!tracer.scanLidarCollect(h, returns_)) return;
     const unsigned per = synth_->raysPerSlot();
     if (returns_.size() < static_cast<std::size_t>(per) * pendingCount_) return;
     const unsigned spokes = image_.spokes;
