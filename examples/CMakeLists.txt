@@ -26,6 +26,10 @@ if (THREEPP_WITH_VULKAN)
     add_subdirectory(vulkan)
 endif ()
 
+if (THREEPP_WITH_WEBGPU)
+    add_subdirectory(webgpu)
+endif ()
+
 if (THREEPP_BUILD_EXAMPLE_PROJECTS)
     add_subdirectory(projects)
 endif ()

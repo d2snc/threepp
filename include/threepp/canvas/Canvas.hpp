@@ -17,11 +17,13 @@ namespace threepp {
 
     enum class GraphicsAPI {
         OpenGL,
-        Vulkan
+        Vulkan,
+        WebGPU
     };
 
     class GLRenderer;
     class VulkanRenderer;
+    class WebGPURenderer;
 
     class Canvas: public PeripheralsEventSource {
 
@@ -148,6 +150,7 @@ namespace threepp {
 
         friend class GLRenderer;
         friend class VulkanRenderer;
+        friend class WebGPURenderer;
 
         struct Impl;
         std::unique_ptr<Impl> pimpl_;

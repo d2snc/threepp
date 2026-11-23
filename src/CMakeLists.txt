@@ -761,6 +761,15 @@ set(sources
 
 )
 
+if (THREEPP_WITH_WEBGPU)
+    list(APPEND publicHeaders
+            "threepp/renderers/WebGPURenderer.hpp"
+    )
+    list(APPEND sources
+            "threepp/renderers/WebGPURenderer.cpp"
+    )
+endif ()
+
 if (THREEPP_WITH_USD)
     list(APPEND publicHeaders
             "threepp/loaders/USDLoader.hpp"
@@ -1085,6 +1094,24 @@ target_include_directories(threepp BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/external/libwebp"
         "${CMAKE_CURRENT_SOURCE_DIR}/external/libwebp/src"
 )
+
+if (THREEPP_WITH_WEBGPU)
+    # The official Emscripten port supplies webgpu.h, the Dawn-style C++
+    # bindings and the JavaScript glue. It must be present while compiling the
+    # renderer and again on every final executable link.
+    target_compile_definitions(threepp PUBLIC THREEPP_WITH_WEBGPU=1)
+    target_compile_options(threepp PUBLIC "SHELL:--use-port=emdawnwebgpu" -msimd128 -pthread)
+    target_link_options(threepp INTERFACE
+            "SHELL:--use-port=emdawnwebgpu"
+            -msimd128
+            -pthread
+            "SHELL:-sASYNCIFY=1"
+            "SHELL:-sPTHREAD_POOL_SIZE=8"
+            "SHELL:-sALLOW_MEMORY_GROWTH=1"
+            "SHELL:-sINITIAL_MEMORY=536870912"
+            "SHELL:-sMAXIMUM_MEMORY=2147483648"
+    )
+endif ()
 
 if (THREEPP_WITH_AUDIO)
     target_include_directories(threepp
