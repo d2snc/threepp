@@ -1,4 +1,4 @@
-add_example(NAME "webgpu_smoke" WEB)
+add_webgpu_page(NAME "webgpu_smoke")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -29,7 +29,5 @@ add_custom_command(
         VERBATIM)
 add_custom_target(usv_web_assets DEPENDS "${USV_ASSET_STAMP}")
 
-add_example(NAME "usv_radar_sonar_web" WEB)
+add_webgpu_page(NAME "usv_radar_sonar_web" PRELOAD "${USV_ASSET_DIR}@/assets")
 add_dependencies(usv_radar_sonar_web usv_web_assets)
-target_link_options(usv_radar_sonar_web PRIVATE
-        "SHELL:--preload-file ${USV_ASSET_DIR}@/assets")

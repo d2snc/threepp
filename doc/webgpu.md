@@ -1,0 +1,98 @@
+# WebGPU in the browser
+
+`WebGPURenderer` is a browser backend: C++ compiled to WebAssembly with Emscripten, drawing through
+WebGPU with the official [Emdawnwebgpu](https://emscripten.org/docs/porting/multimedia_and_graphics/WebGPU-support.html)
+port. It implements the common `Renderer` interface and `SensorRayTracer`, so `MarineRadar` and
+`ImagingSonar` trace their rays on the GPU in the browser as well.
+
+## Building
+
+The `wasm-webgpu` preset needs an activated emsdk (5.0.6 is the tested version):
+
+```shell
+source <emsdk>/emsdk_env.sh
+cmake --preset wasm-webgpu
+cmake --build --preset wasm-webgpu
+```
+
+The pages land in `build/wasm-webgpu/bin`. This configuration builds the WebGPU pages only: the
+library links `-pthread`, `-sASYNCIFY` and `--use-port=emdawnwebgpu` into every executable, which
+the WebGL examples have no use for. Those stay in the `wasm` preset.
+
+| Page                     | What it shows                                                            |
+|--------------------------|--------------------------------------------------------------------------|
+| `webgpu_smoke`           | the material and object subset below, with OrbitControls                 |
+| `usv_radar_sonar_web`    | the USV demo (needs the generated assets, see `examples/webgpu`)         |
+| `webgpu_test_*`          | the browser tests (see [tests/webgpu](../tests/webgpu/README.md))        |
+
+## Serving
+
+```shell
+python3 scripts/serve_webgpu.py build/wasm-webgpu/bin
+```
+
+then open `http://127.0.0.1:8000/webgpu_smoke.html`. Two browser rules decide how a page must be
+served:
+
+* WebGPU is only offered to secure contexts: `https://`, or `http://localhost` / `127.0.0.1`.
+  To open a page from another machine, give the server a certificate:
+  `--host 0.0.0.0 --cert cert.pem --key key.pem`.
+* The pages use WebAssembly threads, which need `SharedArrayBuffer`, which browsers only enable on
+  cross-origin-isolated pages. `serve_webgpu.py` sends `Cross-Origin-Opener-Policy: same-origin`,
+  `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`;
+  another server must send them too. It also serves a precompressed `<file>.gz` in place of `<file>`.
+
+Before the module starts, the page shell (`examples/webgpu/webgpu_shell.html`) checks for
+`navigator.gpu`, cross-origin isolation, an adapter and the adapter limits the renderer needs, and
+says which one is missing instead of failing later. Errors the renderer raises itself (no device,
+limits) appear in the same overlay. Shift+F or the Fullscreen button switches to fullscreen.
+
+## Browsers
+
+Chrome and Edge on the desktop. On Linux, Chrome needs `--enable-unsafe-webgpu
+--enable-features=Vulkan`. The renderer requires an adapter with
+`maxStorageBufferBindingSize` of at least 192 MiB (the sensor tracer binds its whole BVH as one
+storage buffer); every other limit is the WebGPU default.
+
+## Rendering
+
+The scene is shaded forward into an RGBA16Float target plus Depth32Float at the internal resolution,
+`outputSize() * pixelRatio * renderScale`. A present pass then applies `toneMappingExposure` and
+`toneMapping` (None, Linear, Reinhard, Cineon, ACESFilmic, Neutral, AgX, with the three.js formulas)
+and the `outputColorSpace` encode, into the canvas format the browser prefers. The clear colour is
+not tone-mapped, as with the GL backend. In the browser the canvas backing store is the GLFW window
+size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canvas.
+
+| Supported                                                         | Notes                                                                 |
+|-------------------------------------------------------------------|-----------------------------------------------------------------------|
+| `MeshStandardMaterial`, `MeshPhysicalMaterial`                    | three.js GGX / Smith-GGX correlated / Schlick / Lambert, multiscatter IBL; color, opacity, transparent, alphaTest, side, vertexColors, map, roughnessMap (G), metalnessMap (B), normalMap + normalScale (tangents, else derivatives), emissive + emissiveMap + emissiveIntensity, aoMap (uv2 or uv), envMapIntensity, flatShading, texture offset/repeat/rotation. Physical extensions (clearcoat, sheen, transmission, iridescence) are not drawn. |
+| `MeshBasicMaterial`                                               | color, map, vertexColors, opacity, aoMap                              |
+| other material types                                              | drawn as `MeshStandardMaterial`, with a one-time console warning      |
+| `Mesh`, `InstancedMesh`                                           | indexed or not, geometry groups and drawRange, instance matrices and colours, frustum culling, layers, renderOrder |
+| `Sprite`, `TextSprite`                                            | world space (rotation, sizeAttenuation, center) and `screenSpace` (anchored in output pixels, drawn after the scene without depth) |
+| `DirectionalLight` (4), `AmbientLight`, `HemisphereLight` (1)     | `useLegacyLights` scales them by π as GLRenderer does                  |
+| `scene.environment`                                               | equirectangular texture, prefiltered on the GPU once per texture version (GGX mip chain, SH irradiance, split-sum table) |
+| `scene.background`                                                | `Color`, or an equirectangular texture with `backgroundBlurriness`, `backgroundIntensity` and `backgroundRotation` |
+| `Fog`, `FogExp2`                                                  | three.js formulas, on meshes and world sprites                        |
+| `readRGBPixels`, `writeFramebuffer`, `captureAsync`               | the tone-mapped output; `readRGBPixels` blocks through ASYNCIFY, `captureAsync` delivers on a later frame |
+
+Not drawn yet: shadows, render targets, lines, points, skinned meshes, cube-map environments and
+per-material `envMap` (the scene environment is used), clipping planes. Shadows, dynamic resolution
+with temporal resolve, ImGui and rain are the next steps of the USV port, as is the FFT ocean.
+
+## Device loss
+
+A lost device is reported through `statusMessage()` and `deviceLost()`, and the renderer creates a
+new device on the next `render()`, rebuilding its caches as they are used. A device lost again
+right after being re-created is not retried. Pages expose `Module.threeppWebGPU.simulateDeviceLoss()`
+for testing. If a browser cannot present WebGPU canvases at all, `?offscreen=1` renders without
+presenting; readback and capture still work.
+
+## Tests
+
+```shell
+python3 tests/webgpu/run_browser_tests.py --build build/wasm-webgpu
+```
+
+runs the browser tests in headless Chrome on SwiftShader, the software adapter, so no GPU is needed.
+See [tests/webgpu/README.md](../tests/webgpu/README.md).

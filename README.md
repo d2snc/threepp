@@ -198,6 +198,7 @@ All core dependencies are bundled. `CMakePresets.json` holds the configurations 
 | `no-glfw`    | build check only: no GLFW frontend, so no rendering                              |
 | `wasm`       | Emscripten/WebGL2 examples (needs an activated emsdk)                            |
 | `wasm-physx` | as `wasm`, plus PhysX from vcpkg (needs `VCPKG_ROOT` set as well)                |
+| `wasm-webgpu`| the browser WebGPU backend and its pages, see [doc/webgpu.md](doc/webgpu.md)     |
 
 ```shell
 cmake --preset gl

@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>threepp WebGPU</title>
+    <!--
+        Shell of the WebGPU pages (examples/webgpu, tests/webgpu), derived from
+        examples/emshell.html. Before the module is loaded it checks what the
+        page needs and says so plainly when something is missing: navigator.gpu,
+        an adapter, the adapter limits the renderer requires, and the
+        cross-origin isolation WebAssembly threads need. The module script is
+        kept in a <template> until the checks pass; a pthread build that started
+        without isolation would only die on "SharedArrayBuffer is not defined".
+    -->
+    <style>
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        :root {
+            --header-h: 41px;
+            --terminal-h: 160px;
+            --bg: #0d0d0d;
+            --surface: #141414;
+            --border: rgba(255,255,255,0.08);
+            --accent: #7eb8f7;
+            --muted: rgba(255,255,255,0.35);
+        }
+
+        body {
+            background: var(--bg);
+            color: #e0e0e0;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        header {
+            height: var(--header-h);
+            min-height: var(--header-h);
+            padding: 0 16px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            background: rgba(13,13,13,0.9);
+            border-bottom: 1px solid var(--border);
+            z-index: 10;
+        }
+        header a { color: var(--accent); text-decoration: none; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.04em; }
+        header a:hover { color: #aed4ff; }
+        .sep { color: var(--border); }
+        .title { font-size: 0.82rem; color: var(--muted); }
+        .spacer { flex: 1; }
+        .controls { display: flex; align-items: center; gap: 12px; }
+
+        .btn {
+            padding: 3px 10px;
+            font-size: 0.72rem;
+            background: rgba(126,184,247,0.1);
+            color: var(--accent);
+            border: 1px solid rgba(126,184,247,0.25);
+            border-radius: 3px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .btn:hover { background: rgba(126,184,247,0.2); }
+        .btn-terminal { background: rgba(255,255,255,0.04); color: var(--muted); border-color: var(--border); }
+        .btn-terminal.active { color: var(--accent); border-color: rgba(126,184,247,0.4); }
+
+        #canvas-container {
+            flex: 1;
+            min-height: 0;
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        canvas { display: block; outline: none; max-width: 100%; max-height: 100%; }
+        #canvas-container div:has(canvas) {
+            display: flex; align-items: center; justify-content: center;
+            width: 100%; height: 100%; min-height: 0;
+        }
+
+        #loading {
+            position: absolute; inset: 0;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            background: var(--bg); gap: 14px; transition: opacity 0.4s ease; z-index: 5;
+        }
+        #loading.hidden { opacity: 0; pointer-events: none; }
+        .spinner {
+            width: 36px; height: 36px;
+            border: 2px solid rgba(126,184,247,0.12); border-top-color: var(--accent);
+            border-radius: 50%; animation: spin 0.75s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        #load-status { font-size: 0.75rem; color: var(--muted); letter-spacing: 0.05em; }
+        #progress { width: 180px; height: 2px; appearance: none; background: rgba(126,184,247,0.1); border: none; border-radius: 2px; }
+        #progress[hidden] { display: none; }
+
+        /* The explicit failure message: what is missing and what to do about it. */
+        #webgpu-error {
+            position: absolute; inset: 0; z-index: 40;
+            display: none; flex-direction: column; align-items: center; justify-content: center;
+            gap: 14px; padding: 8vh 10vw; background: #0f1418; text-align: center;
+        }
+        #webgpu-error.visible { display: flex; }
+        #webgpu-error h1 { font-size: 1.3rem; color: #f3b9b0; font-weight: 600; }
+        #webgpu-error p { max-width: 760px; color: #d6dde2; line-height: 1.55; white-space: pre-line; font-size: 0.92rem; }
+        #webgpu-error code { color: var(--accent); font-family: 'Cascadia Code', Consolas, monospace; }
+
+        #terminal {
+            height: var(--terminal-h); min-height: var(--terminal-h);
+            background: #0a0a0a; border-top: 1px solid var(--border);
+            display: flex; flex-direction: column;
+        }
+        #terminal.hidden { display: none; }
+        #terminal-bar {
+            padding: 4px 12px; font-size: 0.68rem; color: var(--muted); letter-spacing: 0.08em;
+            border-bottom: 1px solid var(--border); background: var(--surface);
+        }
+        #output {
+            flex: 1; width: 100%; padding: 8px 12px; background: transparent; color: #a0c8a0;
+            font-family: 'Cascadia Code', 'Consolas', 'Lucida Console', monospace;
+            font-size: 0.75rem; line-height: 1.5; border: none; resize: none; outline: none;
+        }
+    </style>
+</head>
+<body>
+
+<header>
+    <a href="https://github.com/markaren/threepp" target="_blank">threepp</a>
+    <span class="sep">/</span>
+    <a href="index.html">examples</a>
+    <span class="sep">/</span>
+    <span class="title" id="page-title"></span>
+    <div class="spacer"></div>
+    <div class="controls">
+        <button class="btn" title="Fullscreen (Shift+F)" onclick="threeppShell.requestFullscreen()">Fullscreen</button>
+        <button class="btn btn-terminal" id="btn-terminal" onclick="toggleTerminal()">Terminal</button>
+    </div>
+</header>
+
+<div id="canvas-container">
+    <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    <div id="loading">
+        <div class="spinner" id="spinner"></div>
+        <progress id="progress" max="100" value="0" hidden></progress>
+        <div id="load-status">Checking WebGPU…</div>
+    </div>
+    <div id="webgpu-error" role="alert"><h1 id="webgpu-error-title"></h1><p id="webgpu-error-detail"></p></div>
+</div>
+
+<div id="terminal">
+    <div id="terminal-bar"><span>STDOUT</span></div>
+    <textarea id="output" readonly></textarea>
+</div>
+
+<template id="threepp-module">{{{ SCRIPT }}}</template>
+
+<script type="text/javascript">
+    var statusElement   = document.getElementById('load-status');
+    var progressElement = document.getElementById('progress');
+    var spinnerElement  = document.getElementById('spinner');
+    var canvasElement   = document.getElementById('canvas');
+    var outputElement   = document.getElementById('output');
+
+    // Limits the renderer needs above the WebGPU defaults. Keep in step with
+    // requiredLimits() in src/threepp/renderers/webgpu/WebGPUContext.cpp.
+    var THREEPP_REQUIRED_LIMITS = [
+        ['maxStorageBufferBindingSize', 192 * 1024 * 1024],
+    ];
+
+    function appendOutput(text) {
+        if (!outputElement) return;
+        outputElement.value += text + '\n';
+        outputElement.scrollTop = outputElement.scrollHeight;
+    }
+
+    var threeppShell = window.threeppShell = {
+        state: 'checking',
+        message: '',
+        fullscreenRequests: 0,
+        showError: function (title, detail) {
+            this.state = this.state === 'checking' || this.state === 'ok' ? 'error' : this.state;
+            this.message = title + ': ' + detail;
+            document.getElementById('webgpu-error-title').textContent = title;
+            document.getElementById('webgpu-error-detail').textContent = detail;
+            document.getElementById('webgpu-error').classList.add('visible');
+            var loading = document.getElementById('loading');
+            if (loading) loading.classList.add('hidden');
+            console.error('[threepp shell] ' + title + ': ' + detail);
+        },
+        requestFullscreen: function () {
+            this.fullscreenRequests++;
+            try {
+                Module.requestFullscreen(false, true);
+            } catch (e) {
+                console.warn('[threepp shell] fullscreen request failed: ' + e);
+            }
+        },
+    };
+
+    var setStatus = function (text) {
+        if (!setStatus.last) setStatus.last = { time: Date.now(), text: '' };
+        if (text === setStatus.last.text) return;
+        var m = text.match(/([^(]+)\((\d+(\.\d+)?)\/(\d+)\)/);
+        var now = Date.now();
+        if (m && now - setStatus.last.time < 30) return;
+        setStatus.last.time = now;
+        setStatus.last.text = text;
+        if (m) {
+            text = m[1];
+            progressElement.value = parseInt(m[2]) * 100;
+            progressElement.max = parseInt(m[4]) * 100;
+            progressElement.hidden = false;
+        } else {
+            progressElement.value = null;
+            progressElement.max = null;
+            progressElement.hidden = true;
+            if (!text) spinnerElement.style.display = 'none';
+        }
+        statusElement.textContent = text;
+    };
+
+    var Module = {
+        print: function (...args) { console.log(...args); appendOutput(args.join(' ')); },
+        printErr: function (...args) { console.error(...args); appendOutput(args.join(' ')); },
+        canvas: canvasElement,
+        setStatus: setStatus,
+        totalDependencies: 0,
+        monitorRunDependencies: function (left) {
+            this.totalDependencies = Math.max(this.totalDependencies, left);
+            setStatus(left ? 'Preparing… (' + (this.totalDependencies - left) + '/' + this.totalDependencies + ')'
+                           : 'All downloads complete.');
+        },
+        onRuntimeInitialized: function () {
+            var loading = document.getElementById('loading');
+            loading.classList.add('hidden');
+            setTimeout(function () { loading.remove(); }, 500);
+        },
+    };
+
+    window.onerror = function () {
+        setStatus('Exception thrown, see JavaScript console');
+        spinnerElement.style.display = 'none';
+    };
+
+    function toggleTerminal() {
+        var panel = document.getElementById('terminal');
+        var button = document.getElementById('btn-terminal');
+        panel.classList.toggle('hidden');
+        button.classList.toggle('active', !panel.classList.contains('hidden'));
+    }
+    document.getElementById('btn-terminal').classList.add('active');
+
+    // Shift+F: fullscreen. Fullscreen needs a user gesture, which a key press is.
+    document.addEventListener('keydown', function (event) {
+        if (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+            (event.key === 'F' || event.code === 'KeyF')) {
+            event.preventDefault();
+            threeppShell.requestFullscreen();
+        }
+    }, true);
+
+    (function () {
+        var name = location.pathname.split('/').pop().replace(/\.html?$/i, '');
+        document.title = name || 'threepp WebGPU';
+        document.getElementById('page-title').textContent = name;
+    })();
+
+    function formatLimit(bytes) {
+        if (typeof bytes !== 'number') return String(bytes);
+        return bytes >= 1024 * 1024 ? Math.floor(bytes / (1024 * 1024)) + ' MiB' : String(bytes);
+    }
+
+    function fail(state, title, detail) {
+        threeppShell.state = state;
+        threeppShell.showError(title, detail);
+        threeppShell.state = state;
+        return false;
+    }
+
+    async function checkWebGPU() {
+        if (!window.isSecureContext) {
+            return fail('unavailable', 'WebGPU unavailable',
+                'This page was not opened from a secure context, and browsers only offer WebGPU to secure ' +
+                'contexts. Open it from https:// or http://localhost, for example with\n' +
+                'python3 scripts/serve_webgpu.py build/wasm-webgpu/bin');
+        }
+        if (!navigator.gpu) {
+            return fail('unavailable', 'WebGPU unavailable',
+                'This browser does not expose navigator.gpu. Use a current Chrome or Edge on the desktop. ' +
+                'On Linux, Chrome needs --enable-unsafe-webgpu --enable-features=Vulkan.');
+        }
+        if (!window.crossOriginIsolated) {
+            return fail('not-isolated', 'Cross-origin isolation missing',
+                'This page runs WebAssembly threads, which need SharedArrayBuffer, which browsers only allow ' +
+                'on cross-origin-isolated pages (COOP: same-origin, COEP: require-corp). Serve the build with\n' +
+                'python3 scripts/serve_webgpu.py <build>/bin\nwhich sends those headers.');
+        }
+        var adapter = null;
+        try {
+            adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        } catch (e) {
+            adapter = null;
+        }
+        if (!adapter) {
+            return fail('no-adapter', 'WebGPU adapter unavailable',
+                'navigator.gpu.requestAdapter() found no GPU. Check chrome://gpu: WebGPU may be blocklisted ' +
+                'for this GPU or driver, or hardware acceleration may be turned off in the browser settings.');
+        }
+        var missing = [];
+        for (var i = 0; i < THREEPP_REQUIRED_LIMITS.length; ++i) {
+            var name = THREEPP_REQUIRED_LIMITS[i][0];
+            var minimum = THREEPP_REQUIRED_LIMITS[i][1];
+            var available = adapter.limits[name];
+            if (!(available >= minimum)) {
+                missing.push(name + ': ' + formatLimit(available) + ' available, ' + formatLimit(minimum) + ' required');
+            }
+        }
+        if (missing.length) {
+            return fail('limits', 'WebGPU adapter limits too small',
+                'The WebGPU adapter of this browser is below what the renderer requires:\n' + missing.join('\n'));
+        }
+        threeppShell.state = 'ok';
+        return true;
+    }
+
+    function startModule() {
+        setStatus('Downloading…');
+        var template = document.getElementById('threepp-module');
+        var scripts = template.content.querySelectorAll('script');
+        for (var i = 0; i < scripts.length; ++i) {
+            // A fresh element: scripts parsed inside a <template> never run.
+            var script = document.createElement('script');
+            for (var a = 0; a < scripts[i].attributes.length; ++a) {
+                script.setAttribute(scripts[i].attributes[a].name, scripts[i].attributes[a].value);
+            }
+            script.textContent = scripts[i].textContent;
+            document.body.appendChild(script);
+        }
+    }
+
+    checkWebGPU().then(function (ok) { if (ok) startModule(); });
+</script>
+</body>
+</html>
