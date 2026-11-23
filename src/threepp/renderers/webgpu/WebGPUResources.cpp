@@ -154,7 +154,11 @@ namespace threepp::webgpu {
             if (entry.buffers[slot] && entry.buffers[slot].GetSize() == std::max<std::uint64_t>(16u, bytes)) {
                 context_->queue.WriteBuffer(entry.buffers[slot], 0, data, bytes);
             } else {
-                entry.buffers[slot] = upload(data, bytes, wgpu::BufferUsage::Vertex, source.label);
+                auto usage = wgpu::BufferUsage::Vertex;
+                // The ocean compute path rewrites position and normal in
+                // place before the ordinary mesh/shadow passes consume them.
+                if (slot == 0 || slot == 1) usage |= wgpu::BufferUsage::Storage;
+                entry.buffers[slot] = upload(data, bytes, usage, source.label);
             }
             entry.sources[slot] = attribute;
             entry.versions[slot] = attribute->version;

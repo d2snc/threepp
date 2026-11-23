@@ -220,6 +220,10 @@ namespace threepp {
          */
         void resetTemporalHistory();
 
+        /** Pins ocean animation to application time; negative resumes the browser clock. */
+        void setSimTime(double seconds);
+        [[nodiscard]] double simTime() const;
+
         void setShadowSettings(const ShadowSettings& settings);
         [[nodiscard]] const ShadowSettings& shadowSettings() const;
 
@@ -260,6 +264,9 @@ namespace threepp {
             std::uint64_t historyResets = 0; // times the temporal history restarted
             std::uint32_t rainCells = 0;     // rain cells the last render() marched
             std::uint32_t rainStreaks = 0;   // streaks the last render() drew
+            std::size_t oceans = 0;           // live FFT-displaced ocean meshes
+            std::size_t oceanCascades = 0;    // active FFT cascades
+            std::size_t oceanReadbacks = 0;   // completed asynchronous height mirrors
         };
         [[nodiscard]] Info info() const;
 

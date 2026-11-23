@@ -7,6 +7,7 @@
 #include "WebGPUContext.hpp"
 #include "WebGPUEnvironment.hpp"
 #include "WebGPUFrame.hpp"
+#include "WebGPUOcean.hpp"
 #include "WebGPUPipelines.hpp"
 #include "WebGPURain.hpp"
 #include "WebGPUResources.hpp"
@@ -134,6 +135,7 @@ namespace threepp {
         webgpu::Pipelines pipelines;
         webgpu::Resources resources;
         webgpu::Environment environment;
+        webgpu::Oceans oceans;
         webgpu::Sensors sensors;
         webgpu::Shadows shadows;
         webgpu::RainRenderer rainRenderer;
@@ -157,6 +159,7 @@ namespace threepp {
         unsigned recoveries = 0;
         std::uint64_t lastRecoveryFrame = 0;
         std::uint64_t frameNumber = 0;
+        double simTime = -1.0;
 
         // Shadows, rain and the overlay as the application set them.
         ShadowSettings shadowSettings;
@@ -185,8 +188,8 @@ namespace threepp {
         std::uint32_t outputWidth = 0, outputHeight = 0;
         std::uint32_t internalWidth = 0, internalHeight = 0;
         unsigned targetGeneration = ~0u;
-        wgpu::Texture sceneColor, sceneMotion, output;
-        wgpu::TextureView sceneColorView, sceneMotionView, outputView;
+        wgpu::Texture sceneColor, sceneMotion, opaqueColor, opaqueDepth, output;
+        wgpu::TextureView sceneColorView, sceneMotionView, opaqueColorView, opaqueDepthView, outputView;
         std::array<wgpu::Texture, 2> sceneDepth, history;
         std::array<wgpu::TextureView, 2> sceneDepthView, historyView;
         wgpu::Buffer presentBuffer;
@@ -195,6 +198,7 @@ namespace threepp {
         std::array<wgpu::BindGroup, 3> presentBindGroups;
         // [p]: the resolve of a frame with parity p.
         std::array<wgpu::BindGroup, 2> temporalBindGroups;
+        wgpu::BindGroup transmissionBindGroup;
         wgpu::Sampler presentSampler;
         bool hasFrame = false;
         std::vector<CaptureCallback> pendingCaptures;
@@ -239,10 +243,11 @@ namespace threepp {
             pipelines.create(context);
             resources.create(context, pipelines);
             environment.create(context, pipelines, resources);
+            oceans.create(context);
             sensors.create(context, pipelines);
             shadows.create(context);
             rainRenderer.create(context, pipelines);
-            frame.create(context, pipelines, resources, environment, shadows);
+            frame.create(context, pipelines, resources, environment, shadows, oceans);
 
             wgpu::SamplerDescriptor sampler{};
             sampler.label = "threepp present sampler";
@@ -266,14 +271,15 @@ namespace threepp {
 
         void dropDeviceObjects() {
             frame.reset();
+            oceans.reset();
             rainRenderer.reset();
             shadows.reset();
             sensors.reset();
             environment.reset();
             resources.reset();
             pipelines.reset();
-            sceneColor = sceneMotion = output = nullptr;
-            sceneColorView = sceneMotionView = outputView = nullptr;
+            sceneColor = sceneMotion = opaqueColor = opaqueDepth = output = nullptr;
+            sceneColorView = sceneMotionView = opaqueColorView = opaqueDepthView = outputView = nullptr;
             sceneDepth = {};
             sceneDepthView = {};
             history = {};
@@ -282,6 +288,7 @@ namespace threepp {
             temporalBuffer = nullptr;
             presentBindGroups = {};
             temporalBindGroups = {};
+            transmissionBindGroup = nullptr;
             presentSampler = nullptr;
             outputWidth = outputHeight = internalWidth = internalHeight = 0;
             hasFrame = false;
@@ -391,16 +398,35 @@ namespace threepp {
             }
             if (internalChanged) {
                 sceneColor = makeTexture("threepp HDR scene colour", iw, ih, webgpu::kSceneColorFormat,
-                                         Usage::RenderAttachment | Usage::TextureBinding);
+                                         Usage::RenderAttachment | Usage::TextureBinding | Usage::CopySrc);
                 sceneColorView = sceneColor.CreateView();
                 sceneMotion = makeTexture("threepp scene motion", iw, ih, webgpu::kMotionFormat,
                                           Usage::RenderAttachment | Usage::TextureBinding);
                 sceneMotionView = sceneMotion.CreateView();
                 for (std::size_t i = 0; i < 2; ++i) {
                     sceneDepth[i] = makeTexture("threepp scene depth", iw, ih, webgpu::kSceneDepthFormat,
-                                                Usage::RenderAttachment | Usage::TextureBinding);
+                                                Usage::RenderAttachment | Usage::TextureBinding | Usage::CopySrc);
                     sceneDepthView[i] = sceneDepth[i].CreateView();
                 }
+                opaqueColor = makeTexture("threepp opaque colour for transmission", iw, ih,
+                                          webgpu::kSceneColorFormat, Usage::CopyDst | Usage::TextureBinding);
+                opaqueColorView = opaqueColor.CreateView();
+                opaqueDepth = makeTexture("threepp opaque depth for transmission", iw, ih,
+                                          webgpu::kSceneDepthFormat, Usage::CopyDst | Usage::TextureBinding);
+                opaqueDepthView = opaqueDepth.CreateView();
+                std::array<wgpu::BindGroupEntry, 3> waterEntries{};
+                waterEntries[0].binding = 0;
+                waterEntries[0].textureView = opaqueColorView;
+                waterEntries[1].binding = 1;
+                waterEntries[1].textureView = opaqueDepthView;
+                waterEntries[2].binding = 2;
+                waterEntries[2].sampler = presentSampler;
+                wgpu::BindGroupDescriptor waterGroup{};
+                waterGroup.label = "threepp physical transmission sources";
+                waterGroup.layout = pipelines.waterLayout;
+                waterGroup.entryCount = waterEntries.size();
+                waterGroup.entries = waterEntries.data();
+                transmissionBindGroup = context.device.CreateBindGroup(&waterGroup);
                 internalWidth = iw;
                 internalHeight = ih;
                 clearColorPending = clearDepthPending = true;
@@ -646,6 +672,9 @@ namespace threepp {
             encoderDescriptor.label = "threepp frame";
             auto encoder = context.device.CreateCommandEncoder(&encoderDescriptor);
 
+            const float oceanTime = static_cast<float>(simTime >= 0.0 ? simTime : emscripten_get_now() * 0.001);
+            frame.encodeOceanCompute(encoder, oceanTime);
+
             for (std::uint32_t cascade = 0; cascade < lastShadowCascades; ++cascade) {
                 wgpu::RenderPassDepthStencilAttachment depth{};
                 depth.view = shadows.layerView(cascade);
@@ -661,26 +690,43 @@ namespace threepp {
             }
             lastShadowDraws = frame.shadowDrawCount();
 
-            // The scene: one pass, or opaque / medium / transparent when the
-            // rain medium has to see the opaque image first.
+            // The scene: physical transmission draws after opaque geometry and
+            // samples a stable copy of its colour/depth. Rain and ordinary
+            // alpha blending then see the completed water surface.
             const bool medium = rainRenderer.cells() > 0;
             {
                 auto pass = beginScenePass(encoder, "threepp forward pass", clearColorNow, clearDepthNow,
                                            effectiveClear);
                 frame.encodeOpaque(pass);
-                if (!medium) frame.encodeTransparent(pass);
                 pass.End();
+            }
+            if (frame.hasWater()) {
+                wgpu::TexelCopyTextureInfo colorSource{};
+                colorSource.texture = sceneColor;
+                wgpu::TexelCopyTextureInfo colorDestination{};
+                colorDestination.texture = opaqueColor;
+                const wgpu::Extent3D extent{internalWidth, internalHeight, 1};
+                encoder.CopyTextureToTexture(&colorSource, &colorDestination, &extent);
+                wgpu::TexelCopyTextureInfo depthSource{};
+                depthSource.texture = sceneDepth[parity];
+                wgpu::TexelCopyTextureInfo depthDestination{};
+                depthDestination.texture = opaqueDepth;
+                encoder.CopyTextureToTexture(&depthSource, &depthDestination, &extent);
+                auto waterPass = beginScenePass(encoder, "threepp physical transmission pass", false, false,
+                                                effectiveClear);
+                frame.encodeWater(waterPass, transmissionBindGroup);
+                waterPass.End();
             }
             if (medium) {
                 auto pass = beginColorPass(encoder, "threepp rain medium", false);
                 rainRenderer.encodeMedium(pass, frame.frameBindGroup(), sceneDepthView[parity]);
                 pass.End();
-                if (frame.hasTransparent()) {
-                    auto transparentPass = beginScenePass(encoder, "threepp transparent pass", false, false,
-                                                          effectiveClear);
-                    frame.encodeTransparent(transparentPass);
-                    transparentPass.End();
-                }
+            }
+            if (frame.hasTransparent()) {
+                auto transparentPass = beginScenePass(encoder, "threepp transparent pass", false, false,
+                                                      effectiveClear);
+                frame.encodeTransparent(transparentPass);
+                transparentPass.End();
             }
             if (rainRenderer.streaks() > 0) {
                 auto pass = beginColorPass(encoder, "threepp rain streaks", true);
@@ -768,6 +814,7 @@ namespace threepp {
 
             auto commands = encoder.Finish();
             context.queue.Submit(1, &commands);
+            oceans.afterSubmit();
             // Browsers present the canvas on requestAnimationFrame;
             // Emdawnwebgpu rejects Surface::Present().
             hasFrame = true;
@@ -796,6 +843,7 @@ namespace threepp {
             if (frameNumber % 60u == 0u) {
                 resources.sweep(frameNumber);
                 frame.sweep(frameNumber);
+                oceans.sweep(frameNumber);
             }
             refreshStatus();
             canvas.showWindow();
@@ -979,6 +1027,9 @@ namespace threepp {
     float WebGPURenderer::sharpness() const { return pimpl_->sharpness; }
     void WebGPURenderer::resetTemporalHistory() { pimpl_->historyResetRequested = true; }
 
+    void WebGPURenderer::setSimTime(double seconds) { pimpl_->simTime = seconds; }
+    double WebGPURenderer::simTime() const { return pimpl_->simTime; }
+
     void WebGPURenderer::setShadowSettings(const ShadowSettings& settings) {
         pimpl_->shadowSettings = settings;
         pimpl_->shadowSettings.cascades = std::clamp(settings.cascades, 1u, 4u);
@@ -1020,6 +1071,9 @@ namespace threepp {
         info.historyResets = pimpl_->historyResets;
         info.rainCells = pimpl_->rainRenderer.cells();
         info.rainStreaks = pimpl_->rainRenderer.streaks();
+        info.oceans = pimpl_->oceans.oceanCount();
+        info.oceanCascades = pimpl_->oceans.cascadeCount();
+        info.oceanReadbacks = pimpl_->oceans.readbacksCompleted();
         return info;
     }
 

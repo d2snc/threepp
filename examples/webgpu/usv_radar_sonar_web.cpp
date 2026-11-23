@@ -3,15 +3,18 @@
 #include "threepp/core/Clock.hpp"
 #include "threepp/extras/marine/UsvRig.hpp"
 #include "threepp/extras/terrain/GeoScene.hpp"
-#include "threepp/geometries/CylinderGeometry.hpp"
 #include "threepp/helpers/ImagingSonar.hpp"
 #include "threepp/helpers/MarineRadar.hpp"
+#include "threepp/lights/AmbientLight.hpp"
+#include "threepp/lights/DirectionalLight.hpp"
+#include "threepp/lights/HemisphereLight.hpp"
 #include "threepp/loaders/GLTFLoader.hpp"
-#include "threepp/materials/MeshStandardMaterial.hpp"
 #include "threepp/objects/Mesh.hpp"
 #include "threepp/objects/Ocean.hpp"
 #include "threepp/renderers/WebGPURenderer.hpp"
+#include "threepp/scenes/FogExp2.hpp"
 #include "threepp/scenes/Scene.hpp"
+#include "threepp/textures/DataTexture.hpp"
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -109,6 +112,37 @@ namespace {
         return value - PI;
     }
 
+    // Small generated HDR environment: it gives the water and painted hulls
+    // something physical to reflect without adding another packaged asset.
+    std::shared_ptr<DataTexture> makeSky(const Vector3& sunDirection) {
+        constexpr unsigned width = 256, height = 128;
+        std::vector<float> data(static_cast<std::size_t>(width) * height * 4u);
+        for (unsigned y = 0; y < height; ++y) {
+            const float latitude = (static_cast<float>(y) + 0.5f) / height * PI - PI * 0.5f;
+            for (unsigned x = 0; x < width; ++x) {
+                const float longitude = (static_cast<float>(x) + 0.5f) / width * 2.f * PI - PI;
+                const Vector3 direction(std::cos(latitude) * std::cos(longitude), std::sin(latitude),
+                                        std::cos(latitude) * std::sin(longitude));
+                const float up = std::max(0.f, direction.y);
+                Color color = direction.y >= 0.f
+                        ? Color(0.34f + 0.20f * (1.f - up), 0.52f + 0.18f * (1.f - up),
+                                0.76f + 0.12f * up)
+                        : Color(0.10f, 0.13f, 0.14f);
+                const float sun = std::pow(std::max(0.f, direction.dot(sunDirection)), 1200.f) * 45.f;
+                auto* output = &data[(static_cast<std::size_t>(y) * width + x) * 4u];
+                output[0] = color.r + sun;
+                output[1] = color.g + sun * 0.93f;
+                output[2] = color.b + sun * 0.80f;
+                output[3] = 1.f;
+            }
+        }
+        auto texture = DataTexture::create(data, width, height);
+        texture->type = Type::Float;
+        texture->mapping = Mapping::EquirectangularReflection;
+        texture->needsUpdate();
+        return texture;
+    }
+
     void tag(Object3D& root, WebGPURenderer& renderer, std::uint32_t id) {
         root.traverse([&](Object3D& object) {
             if (dynamic_cast<Mesh*>(&object)) renderer.setObjectInstanceId(object, id);
@@ -181,8 +215,24 @@ int main() {
         renderer.setClearColor(Color(0x7898ad));
         const double requestedScale = queryNumber("renderScale", -1.0);
         renderer.setRenderScale(requestedScale > 0 ? static_cast<float>(requestedScale) : 0.67f);
+        renderer.setAutoRenderScale(requestedScale <= 0, 33.f);
+        renderer.shadowMap().enabled = true;
 
         auto scene = Scene::create();
+        const Vector3 sunDirection = Vector3(0.55f, 0.66f, -0.51f).normalize();
+        auto sky = makeSky(sunDirection);
+        scene->background = Background(std::static_pointer_cast<Texture>(sky));
+        scene->environment = sky;
+        scene->environmentIntensity = 0.85f;
+        scene->fog = FogExp2(Color(0x91a8b8), 0.00042f);
+        auto sun = DirectionalLight::create(Color(0xffefd8), 2.8f);
+        sun->position.copy(sunDirection).multiplyScalar(2000.f);
+        sun->castShadow = true;
+        scene->add(sun);
+        auto hemisphere = HemisphereLight::create(Color(0xb9d7ef), Color(0x263139), 0.45f);
+        hemisphere->position.set(0, 1, 0);
+        scene->add(hemisphere);
+        scene->add(AmbientLight::create(Color(0xc8d8e3), 0.08f));
         terrain::GeoSceneOptions terrainOptions;
         terrainOptions.packDir = "/assets/aalesund";
         terrainOptions.focus.set(430, 0, 690);
@@ -268,13 +318,7 @@ int main() {
         sonar->quaternion.setFromEuler(sonarEuler);
         boat->add(sonar);
 
-        auto rainMaterial = MeshStandardMaterial::create(
-                MeshStandardMaterial::Params{}.color(Color(0x71818a)).opacity(0.18f).transparent(true));
-        if (!weather->rain.empty()) {
-            auto rainVolume = Mesh::create(CylinderGeometry::create(900, 900, 1400, 48, 1, true), rainMaterial);
-            rainVolume->position.set(820, 700, 760);
-            scene->add(rainVolume);
-        }
+        WebGPURain webgpuRain;
 
         PerspectiveCamera camera(48, canvas.aspect(), 0.2f, 9000);
         camera.position.set(initial.x - 15, 7.5f, initial.z + 12);
@@ -296,8 +340,7 @@ int main() {
         constexpr float rangesNm[] = {0.25f, 0.5f, 0.75f, 1.f};
         float throttleIntegral = 0, simTime = 0, lastPing = -1;
         const float shotTime = static_cast<float>(queryNumber("shot", 0));
-        double frameStarted = emscripten_get_now(), controllerSum = 0;
-        unsigned controllerFrames = 0;
+        double frameStarted = emscripten_get_now();
         Clock clock;
 
         canvas.onKeyPressed([&](const KeyEvent& event) {
@@ -353,6 +396,9 @@ int main() {
             camera.lookAt(Vector3(target.x, 0.5f, target.z));
             terrain->update(camera.position, {rig.position()});
 
+            renderer.setSimTime(simTime);
+            webgpuRain.update(*weather, simTime, camera.position);
+            renderer.setRain(webgpuRain);
             renderer.render(*scene, camera);
             radar->setSimTime(simTime);
             radar->update(renderer);
@@ -379,15 +425,6 @@ int main() {
 
             const double frameMs = emscripten_get_now() - frameStarted;
             frameStarted = emscripten_get_now();
-            controllerSum += frameMs;
-            ++controllerFrames;
-            if (requestedScale <= 0 && controllerFrames >= 30) {
-                const float average = static_cast<float>(controllerSum / controllerFrames);
-                if (average > 35.f) renderer.setRenderScale(renderer.renderScale() - 0.05f);
-                else if (average < 29.f) renderer.setRenderScale(renderer.renderScale() + 0.03f);
-                controllerSum = 0;
-                controllerFrames = 0;
-            }
             const auto status = rig.readout();
             updateUsvStatus(status.surgeSpeed, std::fmod(status.headingDeg + 360.f, 360.f), autopilot,
                             frameMs > 0 ? 1000.0 / frameMs : 0, renderer.renderScale(),

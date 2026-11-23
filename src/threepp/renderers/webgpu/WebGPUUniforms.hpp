@@ -75,9 +75,12 @@ namespace threepp::webgpu {
         Vec4 pbr{1, 0, 0, 1};
         Vec4 extra{1, 1, 1, 0.04f};
         std::array<std::uint32_t, 4> flags{};
+        Vec4 physical{1.5f, 0.f, 0.f, 0.f};// ior, transmission, thickness, attenuation distance
+        Vec4 attenuation{1, 1, 1, 0};      // attenuation colour, scatter distance
+        Vec4 scatter{};                     // scatter colour
         std::array<Vec4, 12> transforms{};
     };
-    static_assert(sizeof(MaterialUniforms) == 272);
+    static_assert(sizeof(MaterialUniforms) == 320);
 
     // sprite.wgsl: Sprite.
     struct SpriteUniforms {
@@ -147,6 +150,7 @@ namespace threepp::webgpu {
     namespace material_bits {
         constexpr std::uint32_t kStandard = 0u;
         constexpr std::uint32_t kBasic = 1u;
+        constexpr std::uint32_t kPhysical = 2u;
 
         constexpr std::uint32_t kMapColor = 1u;
         constexpr std::uint32_t kMapNormal = 2u;

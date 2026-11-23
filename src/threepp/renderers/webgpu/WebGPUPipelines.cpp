@@ -248,6 +248,10 @@ namespace threepp::webgpu {
         rainLayout = makeLayout(device, "threepp rain layout",
                                 {depthTextureEntry(0, fragment, wgpu::TextureViewDimension::e2D),
                                  uniformEntry(1, both, 0)});
+        waterLayout = makeLayout(device, "threepp physical transmission layout",
+                                 {textureEntry(0, fragment),
+                                  depthTextureEntry(1, fragment, wgpu::TextureViewDimension::e2D),
+                                  samplerEntry(2, fragment)});
         prefilterLayout = makeLayout(device, "threepp prefilter layout",
                                      {textureEntry(0, fragment), samplerEntry(1, fragment),
                                       uniformEntry(2, fragment, sizeof(PrefilterUniforms))});
@@ -261,6 +265,8 @@ namespace threepp::webgpu {
 
         meshPipelineLayout_ = makePipelineLayout(device, "threepp mesh pipeline layout",
                                                  {frameLayout, materialLayout, drawLayout});
+        waterPipelineLayout_ = makePipelineLayout(device, "threepp physical transmission pipeline layout",
+                                                  {frameLayout, materialLayout, drawLayout, waterLayout});
         shadowPipelineLayout_ = makePipelineLayout(device, "threepp shadow caster pipeline layout",
                                                    {shadowPassLayout, materialLayout, drawLayout});
         spritePipelineLayout_ = makePipelineLayout(device, "threepp sprite pipeline layout",
@@ -298,6 +304,7 @@ namespace threepp::webgpu {
 
     void Pipelines::reset() {
         meshPipelines_.clear();
+        waterPipelines_.clear();
         shadowPipelines_.clear();
         spritePipelines_.clear();
         presentPipelines_.clear();
@@ -355,6 +362,48 @@ namespace threepp::webgpu {
         auto pipeline = context_->device.CreateRenderPipeline(&descriptor);
         context_->popScope("mesh pipeline " + std::to_string(packed));
         meshPipelines_.emplace(packed, pipeline);
+        return pipeline;
+    }
+
+    wgpu::RenderPipeline Pipelines::water(const MeshPipelineKey& key) {
+        const auto packed = key.packed();
+        if (auto it = waterPipelines_.find(packed); it != waterPipelines_.end()) return it->second;
+
+        MeshVertexLayout vertex(key.attributes);
+        std::array<wgpu::ColorTargetState, 2> targets{};
+        targets[0].format = kSceneColorFormat;
+        targets[0].writeMask = key.colorWrite ? wgpu::ColorWriteMask::All : wgpu::ColorWriteMask::None;
+        targets[1].format = kMotionFormat;
+        targets[1].writeMask = key.writeMotion ? wgpu::ColorWriteMask::All : wgpu::ColorWriteMask::None;
+
+        wgpu::FragmentState fragment{};
+        fragment.module = meshModule_;
+        fragment.entryPoint = "fsWater";
+        fragment.targetCount = targets.size();
+        fragment.targets = targets.data();
+
+        wgpu::DepthStencilState depth{};
+        depth.format = kSceneDepthFormat;
+        depth.depthWriteEnabled = key.depthWrite ? wgpu::OptionalBool::True : wgpu::OptionalBool::False;
+        depth.depthCompare = key.depthCompare;
+
+        wgpu::RenderPipelineDescriptor descriptor{};
+        descriptor.label = "threepp physical transmission pipeline";
+        descriptor.layout = waterPipelineLayout_;
+        descriptor.vertex.module = meshModule_;
+        descriptor.vertex.entryPoint = "vsMain";
+        descriptor.vertex.bufferCount = vertex.buffers.size();
+        descriptor.vertex.buffers = vertex.buffers.data();
+        descriptor.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+        descriptor.primitive.frontFace = key.frontFace;
+        descriptor.primitive.cullMode = key.cull;
+        descriptor.depthStencil = &depth;
+        descriptor.fragment = &fragment;
+
+        context_->pushScope();
+        auto pipeline = context_->device.CreateRenderPipeline(&descriptor);
+        context_->popScope("physical transmission pipeline " + std::to_string(packed));
+        waterPipelines_.emplace(packed, pipeline);
         return pipeline;
     }
 

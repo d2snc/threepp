@@ -42,6 +42,7 @@ const USE_LEGACY_LIGHTS: u32 = 32u;
 
 const KIND_STANDARD: u32 = 0u;
 const KIND_BASIC: u32 = 1u;
+const KIND_PHYSICAL: u32 = 2u;
 
 struct Material {
     color: vec4f,// rgb: linear colour, a: opacity
@@ -49,6 +50,9 @@ struct Material {
     pbr: vec4f,// x: roughness, y: metalness, z: alphaTest, w: aoMapIntensity
     extra: vec4f,// xy: normalScale, z: envMapIntensity, w: dielectric F0
     flags: vec4u,// x: kind, y: maps, z: switches, w: uv sets
+    physical: vec4f,// x: ior, y: transmission, z: thickness, w: attenuation distance
+    attenuation: vec4f,// rgb: Beer-Lambert colour, w: scatter distance
+    scatter: vec4f,// rgb: single-scattering colour
     // Per map (colour, normal, roughness, metalness, emissive, ao): the two rows
     // of the texture's uv transform, three.js Texture.matrix.
     transforms: array<vec4f, 12>,
@@ -69,6 +73,13 @@ struct Material {
 
 @group(2) @binding(0) var<uniform> object: Object;
 @group(2) @binding(1) var<uniform> material: Material;
+
+// The opaque frame copied just before transmissive physical materials draw.
+// Keeping it separate from the render attachments is required by WebGPU and
+// also gives refraction a stable source when several water triangles overlap.
+@group(3) @binding(0) var opaqueColor: texture_2d<f32>;
+@group(3) @binding(1) var opaqueDepth: texture_depth_2d;
+@group(3) @binding(2) var opaqueSampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3f,
@@ -388,6 +399,154 @@ fn fsMain(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> FragmentOu
     }
     var out: FragmentOut;
     out.color = vec4f(outgoing, alpha);
+    out.motion = motionVector(in.currentClip, in.previousClip);
+    return out;
+}
+
+// Screen-space volume transmission for MeshPhysicalMaterial. The opaque
+// colour/depth are copied before this pass, so the surface can refract the
+// harbour/terrain underneath it while its reflection still comes from the
+// same prefiltered environment used by the standard BRDF.
+@fragment
+fn fsWater(in: VertexOut, @builtin(front_facing) frontFacing: bool) -> FragmentOut {
+    let switches = material.flags.z;
+    let colorUv = mapUv(0u, in.uv, in.uv2);
+    let normalUv = mapUv(1u, in.uv, in.uv2);
+    var colorTexel = vec4f(1.0);
+    if (hasMap(MAP_COLOR)) {
+        colorTexel = textureSample(colorMap, colorSampler, colorUv);
+    }
+    var normalTexel = vec3f(0.5, 0.5, 1.0);
+    if (hasMap(MAP_NORMAL)) {
+        normalTexel = textureSample(normalMap, normalSampler, normalUv).xyz;
+    }
+    var roughnessTexel = 1.0;
+    if (hasMap(MAP_ROUGHNESS)) {
+        roughnessTexel = textureSample(roughnessMap, roughnessSampler, mapUv(2u, in.uv, in.uv2)).g;
+    }
+
+    let diffuseColor = vec4f(material.color.rgb, material.color.a) * colorTexel * in.color;
+    if (diffuseColor.a < material.pbr.z) {
+        discard;
+    }
+    let viewDir = select(normalize(frame.cameraPosition.xyz - in.worldPosition),
+                         normalize(vec3f(frame.view[0].z, frame.view[1].z, frame.view[2].z)),
+                         frame.cameraPosition.w > 0.5);
+    let q0 = dpdx(in.worldPosition);
+    let q1 = -dpdy(in.worldPosition);
+    let faceDirection = select(-1.0, 1.0, frontFacing);
+    var faceNormal = normalize(cross(q0, q1));
+    if (dot(faceNormal, viewDir) < 0.0) {
+        faceNormal = -faceNormal;
+    }
+    let vertexNormalLength = length(in.normal);
+    var geometryNormal = faceNormal;
+    if (vertexNormalLength > 1e-6 && (switches & USE_FLAT) == 0u) {
+        geometryNormal = normalize(in.normal) * faceDirection;
+    }
+    var n = geometryNormal;
+    if (hasMap(MAP_NORMAL)) {
+        let st0 = dpdx(normalUv);
+        let st1 = -dpdy(normalUv);
+        var mapN = normalTexel * 2.0 - vec3f(1.0);
+        mapN = vec3f(mapN.xy * material.extra.xy, mapN.z);
+        let q1perp = cross(q1, geometryNormal);
+        let q0perp = cross(geometryNormal, q0);
+        let t = q1perp * st0.x + q0perp * st1.x;
+        let b = q1perp * st0.y + q0perp * st1.y;
+        let determinant = max(dot(t, t), dot(b, b));
+        let scale = select(inverseSqrt(determinant), 0.0, determinant == 0.0);
+        n = normalize(mat3x3f(t * scale, b * scale, geometryNormal) * mapN);
+    }
+
+    let ior = max(material.physical.x, 1.0);
+    let transmission = saturate(material.physical.y);
+    let thickness = max(material.physical.z, 0.0);
+    let dotNV = saturate(dot(n, viewDir));
+    let incident = -viewDir;
+    var refracted = refract(incident, n, 1.0 / ior);
+    if (dot(refracted, refracted) < 1e-8) {
+        refracted = incident;
+    }
+
+    let baseUv = clamp(in.position.xy * frame.viewport.zw, vec2f(0.001), vec2f(0.999));
+    let proxyDistance = max(thickness, 0.05) / max(dotNV, 0.20);
+    let exitWorld = in.worldPosition + refracted * proxyDistance;
+    let exitClip = frame.viewProjection * vec4f(exitWorld, 1.0);
+    let exitNdc = exitClip.xy / max(abs(exitClip.w), 1e-6);
+    var refractedUv = clamp(vec2f(exitNdc.x * 0.5 + 0.5, 0.5 - exitNdc.y * 0.5),
+                            vec2f(0.001), vec2f(0.999));
+    var refractedPixel = vec2i(refractedUv * frame.viewport.xy);
+    var backgroundDepth = textureLoad(opaqueDepth, refractedPixel, 0);
+    // Never pull a foreground vessel into the water. Falling back to the
+    // undistorted pixel keeps silhouettes stable along the shoreline/hull.
+    if (backgroundDepth <= in.position.z + 1e-5) {
+        refractedUv = baseUv;
+        refractedPixel = vec2i(refractedUv * frame.viewport.xy);
+        backgroundDepth = textureLoad(opaqueDepth, refractedPixel, 0);
+    }
+    let background = textureSampleLevel(opaqueColor, opaqueSampler, refractedUv, 0.0).rgb;
+
+    var pathLength = proxyDistance;
+    if (backgroundDepth < 0.999999 && backgroundDepth > in.position.z) {
+        let ndc = vec4f(refractedUv.x * 2.0 - 1.0, 1.0 - refractedUv.y * 2.0,
+                        backgroundDepth, 1.0);
+        let worldH = frame.inverseViewProjection * ndc;
+        let backgroundWorld = worldH.xyz / max(abs(worldH.w), 1e-6);
+        // Shallow water uses the real seabed distance; deep water is capped
+        // by the material's proxy thickness, as Ocean's material specifies.
+        pathLength = min(length(backgroundWorld - in.worldPosition), proxyDistance);
+    }
+    var attenuation = vec3f(1.0);
+    if (material.physical.w > 0.0) {
+        attenuation = pow(max(material.attenuation.rgb, vec3f(1e-4)),
+                          vec3f(pathLength / material.physical.w));
+    }
+    var transmitted = background * attenuation;
+    if (material.attenuation.w > 0.0) {
+        let scattered = 1.0 - exp(-pathLength / material.attenuation.w);
+        let skyIrradiance = shIrradiance(envDirection(n)) * frame.env.z * RECIPROCAL_PI;
+        transmitted += skyIrradiance * material.scatter.rgb * scattered;
+    }
+
+    let roughness = clamp(material.pbr.x * roughnessTexel, 0.0525, 1.0);
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - dotNV, 5.0);
+    var reflection = vec3f(0.0);
+    if (frame.env.x > 0.5) {
+        var reflected = reflect(-viewDir, n);
+        reflected = normalize(mix(reflected, n, roughness * roughness));
+        reflection = textureSampleLevel(envRadiance, envSampler, equirectUv(envDirection(reflected)),
+                                        roughness * frame.env.y).rgb * frame.env.z * material.extra.z;
+    }
+    // Add the directional-light highlight at the surface. Environment
+    // reflection provides the broad lobe; this preserves a crisp sun glint.
+    for (var i = 0u; i < u32(frame.ambient.w); i++) {
+        let l = frame.directional[i].direction.xyz;
+        let h = normalize(l + viewDir);
+        let dotNL = saturate(dot(n, l));
+        let alpha = roughness * roughness;
+        let specular = (f0 + (1.0 - f0) * pow(1.0 - saturate(dot(l, h)), 5.0)) *
+                       vGgxSmithCorrelated(alpha, dotNL, dotNV) * dGgx(alpha, saturate(dot(n, h)));
+        reflection += frame.directional[i].color.rgb * dotNL * specular;
+    }
+
+    let body = mix(diffuseColor.rgb, transmitted, transmission);
+    var outgoing = mix(body, reflection, fresnel);
+    if ((switches & USE_FOG) != 0u) {
+        let mode = u32(frame.fogColor.w);
+        var fogFactor = 0.0;
+        if (mode == 1u) {
+            fogFactor = smoothstep(frame.fogParams.x, frame.fogParams.y, in.viewDepth);
+        } else if (mode == 2u) {
+            let density = frame.fogParams.z;
+            fogFactor = 1.0 - exp(-density * density * in.viewDepth * in.viewDepth);
+        }
+        outgoing = mix(outgoing, frame.fogColor.rgb, fogFactor);
+    }
+    var out: FragmentOut;
+    out.color = vec4f(outgoing, 1.0);
     out.motion = motionVector(in.currentClip, in.previousClip);
     return out;
 }

@@ -6,7 +6,7 @@
 
 foreach (page webgpu_test_smoke webgpu_test_materials webgpu_test_resize webgpu_test_device_loss
                webgpu_test_cache webgpu_test_sensors webgpu_test_shadows webgpu_test_temporal
-               webgpu_test_render_scale webgpu_test_rain)
+               webgpu_test_render_scale webgpu_test_rain webgpu_test_ocean)
     add_webgpu_page(NAME ${page} TEST)
     target_include_directories(${page} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 endforeach ()

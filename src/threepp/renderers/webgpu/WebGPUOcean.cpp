@@ -1,0 +1,594 @@
+#include "WebGPUOcean.hpp"
+
+#include "WebGPUCommon.hpp"
+
+#include "threepp/math/Rng.hpp"
+#include "threepp/objects/DisplacedMesh.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_displace.wgsl.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_ifft.wgsl.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_spectrum.wgsl.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+
+namespace threepp::webgpu {
+
+    namespace {
+
+        struct alignas(16) SpectrumUniforms {
+            std::array<std::uint32_t, 4> counts{};
+            std::array<float, 4> sea{};
+            std::array<float, 4> band{};
+            std::array<float, 4> swell{};
+        };
+        static_assert(sizeof(SpectrumUniforms) == 64);
+
+        struct alignas(16) DisplaceUniforms {
+            std::array<std::uint32_t, 4> counts{};
+            std::array<std::uint32_t, 4> moreCounts{};
+            std::array<float, 4> extent{};
+            std::array<float, 4> waves{};
+            std::array<float, 4> shape{};
+            std::array<float, 4> hull0{};
+            std::array<float, 4> hull1{};
+            std::array<float, 4> hull2{};
+        };
+        static_assert(sizeof(DisplaceUniforms) == 128);
+
+        struct SeaSignature {
+            std::uint32_t size = 0;
+            std::array<float, 11> values{};
+            bool shortWave = false;
+            bool operator==(const SeaSignature& other) const {
+                return size == other.size && values == other.values && shortWave == other.shortWave;
+            }
+        };
+
+        wgpu::Buffer buffer(Context& context, const char* label, std::uint64_t size, wgpu::BufferUsage usage,
+                            const void* data = nullptr) {
+            wgpu::BufferDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.size = std::max<std::uint64_t>(16u, alignTo(size, 4u));
+            descriptor.usage = usage;
+            auto result = context.device.CreateBuffer(&descriptor);
+            if (data && size) context.queue.WriteBuffer(result, 0, data, size);
+            return result;
+        }
+
+        wgpu::BindGroupLayoutEntry binding(std::uint32_t index, wgpu::BufferBindingType type,
+                                           std::uint64_t minimum = 0) {
+            wgpu::BindGroupLayoutEntry entry{};
+            entry.binding = index;
+            entry.visibility = wgpu::ShaderStage::Compute;
+            entry.buffer.type = type;
+            entry.buffer.minBindingSize = minimum;
+            return entry;
+        }
+
+        wgpu::BindGroupLayout layout(Context& context, const char* label,
+                                     const std::vector<wgpu::BindGroupLayoutEntry>& entries) {
+            wgpu::BindGroupLayoutDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.entryCount = entries.size();
+            descriptor.entries = entries.data();
+            return context.device.CreateBindGroupLayout(&descriptor);
+        }
+
+        wgpu::PipelineLayout pipelineLayout(Context& context, const char* label,
+                                            const wgpu::BindGroupLayout& group) {
+            wgpu::PipelineLayoutDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.bindGroupLayoutCount = 1;
+            descriptor.bindGroupLayouts = &group;
+            return context.device.CreatePipelineLayout(&descriptor);
+        }
+
+        wgpu::ComputePipeline compute(Context& context, const char* label, const wgpu::ShaderModule& module,
+                                      const char* entryPoint, const wgpu::PipelineLayout& pipelineLayout) {
+            wgpu::ComputePipelineDescriptor descriptor{};
+            descriptor.label = label;
+            descriptor.layout = pipelineLayout;
+            descriptor.compute.module = module;
+            descriptor.compute.entryPoint = entryPoint;
+            context.pushScope();
+            auto result = context.device.CreateComputePipeline(&descriptor);
+            context.popScope(label);
+            return result;
+        }
+
+        std::string replaceAll(std::string value, const std::string& from, const std::string& to) {
+            for (std::size_t at = 0; (at = value.find(from, at)) != std::string::npos; at += to.size()) {
+                value.replace(at, from.size(), to);
+            }
+            return value;
+        }
+
+        bool powerOfTwo(std::uint32_t value) {
+            return value >= 2u && (value & (value - 1u)) == 0u;
+        }
+
+        float swellShape(double kx, double kz, float period, float theta, float spread) {
+            constexpr double pi = 3.14159265358979323846;
+            const double kl = std::hypot(kx, kz);
+            const double w = std::sqrt(9.81 * kl);
+            const double x = period * w / (2.0 * pi);
+            const double sigma = x <= 1.0 ? 0.07 : 0.09;
+            const double d = (x - 1.0) / sigma;
+            const double gamma = std::pow(6.0, std::exp(-0.5 * d * d));
+            const double x2 = x * x;
+            const double sf = std::exp(-1.25 / (x2 * x2)) * gamma / (x2 * x2 * x);
+            const double c = std::clamp(-(kx * std::cos(theta) + kz * std::sin(theta)) / kl, -1.0, 1.0);
+            const double halfCos = std::max(std::sqrt(0.5 * (1.0 + c)), 1e-6);
+            return static_cast<float>(sf * std::pow(halfCos, 2.0 * std::max(spread, 1.f)) / (w * kl));
+        }
+
+        float swellScale(const DisplacedMesh& mesh, std::uint32_t n, float tile, float kMin, float kMax,
+                         float cutoff) {
+            const auto& p = mesh.params;
+            if (!(p.swellHeight > 0.f) || !(p.swellPeriod > 0.f) || !(tile > 0.f)) return 0.f;
+            constexpr double pi = 3.14159265358979323846;
+            const double dk = 2.0 * pi / tile;
+            const double kp = std::pow(2.0 * pi / p.swellPeriod, 2.0) / 9.81;
+            if (kp < 2.0 * dk || kp < kMin || (kMax > 0.f && kp > kMax)) return 0.f;
+            double sum = 0.0;
+            for (std::uint32_t y = 0; y < n; ++y) {
+                for (std::uint32_t x = 0; x < n; ++x) {
+                    const double kx = (double(x) - 0.5 * n) * dk;
+                    const double kz = (double(y) - 0.5 * n) * dk;
+                    const double kl = std::hypot(kx, kz);
+                    if (kl < 1e-4 || kl < kMin || (kMax > 0.f && kl > kMax)) continue;
+                    sum += swellShape(kx, kz, p.swellPeriod, p.swellTheta, p.swellSpread) *
+                           std::exp(-(kx * kx + kz * kz) * cutoff * cutoff);
+                }
+            }
+            if (!(sum > 0.0)) return 0.f;
+            const double variance = double(p.swellHeight) * p.swellHeight / 16.0;
+            return static_cast<float>(variance * tile * tile / (2.0 * sum));
+        }
+
+    }// namespace
+
+    struct Oceans::State {
+        struct Cascade {
+            std::uint32_t size = 0;
+            float tile = 0.f;
+            wgpu::Buffer noise;
+            wgpu::Buffer h0;
+            wgpu::Buffer height;
+            wgpu::Buffer displacement;
+            wgpu::Buffer uniforms;
+            wgpu::BindGroup spectrumGroup;
+            wgpu::BindGroup fftGroup;
+            SeaSignature signature;
+            bool spectrumDirty = true;
+        };
+        struct Readback {
+            wgpu::Buffer buffer;
+            bool busy = false;
+            bool pendingMap = false;
+        };
+
+        unsigned id = 0;
+        std::weak_ptr<Object3D> owner;
+        DisplacedMesh* mesh = nullptr;
+        std::array<Cascade, 3> cascades;
+        std::uint32_t mask = 0;
+        wgpu::Buffer displaceUniforms;
+        wgpu::BindGroup displaceGroup;
+        const void* positionBuffer = nullptr;
+        const void* normalBuffer = nullptr;
+        std::array<Readback, 4> readbacks;
+        std::array<std::uint64_t, 6> readbackOffsets{};
+        std::uint64_t readbackBytes = 0;
+        std::uint64_t lastUsed = 0;
+        std::size_t nextReadback = 0;
+    };
+
+    void Oceans::create(Context& context) {
+        reset();
+        context_ = &context;
+        alive_ = std::make_shared<int>(0);
+        createPipelines();
+    }
+
+    void Oceans::reset() {
+        alive_.reset();
+        states_.clear();
+        fftPipelines_.clear();
+        jobs_.clear();
+        spectrumModule_ = nullptr;
+        displaceModule_ = nullptr;
+        spectrumLayout_ = nullptr;
+        fftLayout_ = nullptr;
+        displaceLayout_ = nullptr;
+        spectrumPipelineLayout_ = nullptr;
+        fftPipelineLayout_ = nullptr;
+        displacePipelineLayout_ = nullptr;
+        buildSpectrumPipeline_ = nullptr;
+        evolvePipeline_ = nullptr;
+        displacePipeline_ = nullptr;
+        context_ = nullptr;
+        readbacksCompleted_ = 0;
+    }
+
+    void Oceans::createPipelines() {
+        spectrumLayout_ = layout(*context_, "threepp ocean spectrum layout",
+                                 {binding(0, wgpu::BufferBindingType::Uniform, sizeof(SpectrumUniforms)),
+                                  binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
+                                  binding(2, wgpu::BufferBindingType::Storage),
+                                  binding(3, wgpu::BufferBindingType::Storage),
+                                  binding(4, wgpu::BufferBindingType::Storage)});
+        fftLayout_ = layout(*context_, "threepp ocean IFFT layout",
+                            {binding(0, wgpu::BufferBindingType::Storage),
+                             binding(1, wgpu::BufferBindingType::Storage)});
+        std::vector<wgpu::BindGroupLayoutEntry> displaceEntries;
+        displaceEntries.push_back(binding(0, wgpu::BufferBindingType::Uniform, sizeof(DisplaceUniforms)));
+        for (std::uint32_t i = 1; i <= 6; ++i) displaceEntries.push_back(binding(i, wgpu::BufferBindingType::ReadOnlyStorage));
+        displaceEntries.push_back(binding(7, wgpu::BufferBindingType::Storage));
+        displaceEntries.push_back(binding(8, wgpu::BufferBindingType::Storage));
+        displaceLayout_ = layout(*context_, "threepp ocean displacement layout", displaceEntries);
+        spectrumPipelineLayout_ = pipelineLayout(*context_, "threepp ocean spectrum pipeline layout", spectrumLayout_);
+        fftPipelineLayout_ = pipelineLayout(*context_, "threepp ocean IFFT pipeline layout", fftLayout_);
+        displacePipelineLayout_ = pipelineLayout(*context_, "threepp ocean displacement pipeline layout", displaceLayout_);
+
+        spectrumModule_ = context_->createShader("ocean_spectrum.wgsl", {{wgsl::ocean_spectrumFile, wgsl::ocean_spectrum}});
+        displaceModule_ = context_->createShader("ocean_displace.wgsl", {{wgsl::ocean_displaceFile, wgsl::ocean_displace}});
+        buildSpectrumPipeline_ = compute(*context_, "threepp ocean h0 pipeline", spectrumModule_, "buildH0",
+                                         spectrumPipelineLayout_);
+        evolvePipeline_ = compute(*context_, "threepp ocean evolve pipeline", spectrumModule_, "evolve",
+                                  spectrumPipelineLayout_);
+        displacePipeline_ = compute(*context_, "threepp ocean displacement pipeline", displaceModule_, "displace",
+                                    displacePipelineLayout_);
+    }
+
+    Oceans::FftPipelines& Oceans::fft(std::uint32_t size) {
+        if (auto it = fftPipelines_.find(size); it != fftPipelines_.end()) return it->second;
+        if (!powerOfTwo(size) || size > 512u) throw std::runtime_error("WebGPU ocean FFT size must be a power of two up to 512");
+        std::uint32_t log = 0;
+        for (auto n = size; n > 1u; n >>= 1u) ++log;
+        std::string source = wgsl::ocean_ifft;
+        source = replaceAll(std::move(source), "__DOUBLE_N__", std::to_string(2u * size));
+        source = replaceAll(std::move(source), "__HALF_N__", std::to_string(size / 2u));
+        source = replaceAll(std::move(source), "__LOG_N__", std::to_string(log));
+        source = replaceAll(std::move(source), "__N__", std::to_string(size));
+        FftPipelines result;
+        result.module = context_->createShader("ocean_ifft.wgsl", {{wgsl::ocean_ifftFile, source.c_str()}});
+        result.horizontal = compute(*context_, "threepp ocean horizontal IFFT", result.module, "horizontal",
+                                    fftPipelineLayout_);
+        result.vertical = compute(*context_, "threepp ocean vertical IFFT", result.module, "vertical",
+                                  fftPipelineLayout_);
+        return fftPipelines_.emplace(size, std::move(result)).first->second;
+    }
+
+    std::shared_ptr<Oceans::State> Oceans::makeState(DisplacedMesh& mesh) {
+        auto state = std::make_shared<State>();
+        state->id = mesh.id;
+        state->owner = mesh.weak_from_this();
+        state->mesh = &mesh;
+        const std::array<float, 3> tiles{mesh.params.tileSize0, mesh.params.tileSize1, mesh.params.tileSize2};
+        const std::array<std::uint32_t, 3> sizes{mesh.params.textureSize0, mesh.params.textureSize1,
+                                                 mesh.params.textureSize2};
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            if (!(tiles[i] > 0.f)) continue;
+            if (!powerOfTwo(sizes[i]) || sizes[i] < 2u || sizes[i] > 512u) {
+                throw std::runtime_error("WebGPU ocean cascade size must be a power of two in [2, 512]");
+            }
+            auto& cascade = state->cascades[i];
+            cascade.size = sizes[i];
+            cascade.tile = tiles[i];
+            const std::uint64_t cells = std::uint64_t(sizes[i]) * sizes[i];
+            std::vector<float> gaussian(static_cast<std::size_t>(cells) * 2u);
+            math::Rng rng(0xC0FFEEu);
+            for (auto& value: gaussian) value = rng.nextGaussian();
+            cascade.noise = buffer(*context_, "threepp ocean Gaussian noise", cells * 8u,
+                                   wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, gaussian.data());
+            cascade.h0 = buffer(*context_, "threepp ocean h0", cells * 16u,
+                                wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+            const auto fieldUsage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc |
+                                    wgpu::BufferUsage::CopyDst;
+            cascade.height = buffer(*context_, "threepp ocean height", cells * 8u, fieldUsage);
+            cascade.displacement = buffer(*context_, "threepp ocean horizontal displacement", cells * 8u, fieldUsage);
+            cascade.uniforms = buffer(*context_, "threepp ocean spectrum uniforms", sizeof(SpectrumUniforms),
+                                      wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
+            std::array<wgpu::BindGroupEntry, 5> entries{};
+            const std::array<wgpu::Buffer, 5> buffers{cascade.uniforms, cascade.noise, cascade.h0, cascade.height,
+                                                       cascade.displacement};
+            for (std::uint32_t b = 0; b < entries.size(); ++b) {
+                entries[b].binding = b;
+                entries[b].buffer = buffers[b];
+                entries[b].size = buffers[b].GetSize();
+            }
+            wgpu::BindGroupDescriptor descriptor{};
+            descriptor.label = "threepp ocean spectrum group";
+            descriptor.layout = spectrumLayout_;
+            descriptor.entryCount = entries.size();
+            descriptor.entries = entries.data();
+            cascade.spectrumGroup = context_->device.CreateBindGroup(&descriptor);
+            std::array<wgpu::BindGroupEntry, 2> fftEntries{};
+            fftEntries[0].binding = 0;
+            fftEntries[0].buffer = cascade.height;
+            fftEntries[0].size = cascade.height.GetSize();
+            fftEntries[1].binding = 1;
+            fftEntries[1].buffer = cascade.displacement;
+            fftEntries[1].size = cascade.displacement.GetSize();
+            descriptor.label = "threepp ocean IFFT group";
+            descriptor.layout = fftLayout_;
+            descriptor.entryCount = fftEntries.size();
+            descriptor.entries = fftEntries.data();
+            cascade.fftGroup = context_->device.CreateBindGroup(&descriptor);
+            state->mask |= 1u << i;
+            static_cast<void>(fft(sizes[i]));
+        }
+        // The displacement layout is fixed at three cascades. Disabled slots
+        // bind a tiny valid buffer and are masked before the shader reads it.
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            if ((state->mask & (1u << i)) != 0u) continue;
+            auto& cascade = state->cascades[i];
+            cascade.size = 1;
+            cascade.tile = 1.f;
+            cascade.height = buffer(*context_, "threepp ocean disabled height", 16u,
+                                    wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+            cascade.displacement = buffer(*context_, "threepp ocean disabled displacement", 16u,
+                                          wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+        }
+        state->displaceUniforms = buffer(*context_, "threepp ocean displacement uniforms", sizeof(DisplaceUniforms),
+                                         wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
+        std::uint64_t offset = 0;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            if ((state->mask & (1u << i)) == 0u) continue;
+            const auto bytes = std::uint64_t(state->cascades[i].size) * state->cascades[i].size * 8u;
+            state->readbackOffsets[2u * i] = offset;
+            offset += alignTo(bytes, 4u);
+            state->readbackOffsets[2u * i + 1u] = offset;
+            offset += alignTo(bytes, 4u);
+        }
+        state->readbackBytes = offset;
+        for (auto& readback: state->readbacks) {
+            readback.buffer = buffer(*context_, "threepp ocean height readback", offset,
+                                     wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead);
+        }
+        return state;
+    }
+
+    void Oceans::beginFrame(std::uint64_t frame) {
+        frame_ = frame;
+        jobs_.clear();
+    }
+
+    void Oceans::prepare(DisplacedMesh& mesh, GeometryBuffers& geometry) {
+        auto& state = states_[mesh.id];
+        if (!state) state = makeState(mesh);
+        state->lastUsed = frame_;
+        if (std::find(jobs_.begin(), jobs_.end(), state) == jobs_.end()) jobs_.push_back(state);
+        if (state->positionBuffer != geometry.buffers[0].Get() ||
+            state->normalBuffer != geometry.buffers[1].Get()) {
+            rebuildGroups(*state, geometry);
+        }
+    }
+
+    void Oceans::rebuildGroups(State& state, GeometryBuffers& geometry) {
+        if (!geometry.buffers[0] || !geometry.buffers[1]) return;
+        std::array<wgpu::BindGroupEntry, 9> entries{};
+        entries[0].binding = 0;
+        entries[0].buffer = state.displaceUniforms;
+        entries[0].size = sizeof(DisplaceUniforms);
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            auto& cascade = state.cascades[i];
+            entries[1u + 2u * i].binding = 1u + 2u * i;
+            entries[1u + 2u * i].buffer = cascade.height;
+            entries[1u + 2u * i].size = cascade.height.GetSize();
+            entries[2u + 2u * i].binding = 2u + 2u * i;
+            entries[2u + 2u * i].buffer = cascade.displacement;
+            entries[2u + 2u * i].size = cascade.displacement.GetSize();
+        }
+        entries[7].binding = 7;
+        entries[7].buffer = geometry.buffers[0];
+        entries[7].size = geometry.buffers[0].GetSize();
+        entries[8].binding = 8;
+        entries[8].buffer = geometry.buffers[1];
+        entries[8].size = geometry.buffers[1].GetSize();
+        wgpu::BindGroupDescriptor descriptor{};
+        descriptor.label = "threepp ocean displacement group";
+        descriptor.layout = displaceLayout_;
+        descriptor.entryCount = entries.size();
+        descriptor.entries = entries.data();
+        state.displaceGroup = context_->device.CreateBindGroup(&descriptor);
+        state.positionBuffer = geometry.buffers[0].Get();
+        state.normalBuffer = geometry.buffers[1].Get();
+    }
+
+    void Oceans::encode(wgpu::CommandEncoder& encoder, float elapsedSeconds) {
+        constexpr float twoPi = 6.28318530717958647692f;
+        for (const auto& state: jobs_) {
+            auto& mesh = *state->mesh;
+            const float tiles[3]{mesh.params.tileSize0, mesh.params.tileSize1, mesh.params.tileSize2};
+            const float handoff01 = tiles[1] > 0.f ? twoPi / tiles[1] : 0.f;
+            const float handoffMetres = tiles[2] > 0.f
+                    ? std::max(DisplacedMesh::kShortWaveHandoff * tiles[1],
+                               5.f * tiles[1] / float(mesh.params.textureSize1))
+                    : 0.f;
+            const float handoff12 = handoffMetres > 0.f ? twoPi / handoffMetres : 0.f;
+
+            wgpu::ComputePassDescriptor passDescriptor{};
+            passDescriptor.label = "threepp ocean FFT";
+            auto pass = encoder.BeginComputePass(&passDescriptor);
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                if ((state->mask & (1u << i)) == 0u) continue;
+                auto& cascade = state->cascades[i];
+                const float kMin = i == 0 ? 0.f : (i == 1 ? handoff01 : handoff12);
+                const float kMax = i == 0 ? handoff01 : (i == 1 ? handoff12 : 0.f);
+                const float cutoff = kMax > 0.f
+                        ? (i == 0 || handoffMetres > 0.f ? 0.05f : 0.12f) * (twoPi / kMax)
+                        : cascade.tile / float(cascade.size);
+                SpectrumUniforms uniforms{};
+                uniforms.counts = {cascade.size, mesh.shortWaveSpectrumOn() ? 1u : 0u, 0u, 0u};
+                uniforms.sea = {cascade.tile,
+                                mesh.params.windTheta + (i == 1 ? 0.463647609f : 0.f),
+                                mesh.params.windSpeed, cutoff};
+                uniforms.band = {kMin, kMax, mesh.params.fetch,
+                                 i == 0 ? swellScale(mesh, cascade.size, cascade.tile, kMin, kMax, cutoff) : 0.f};
+                uniforms.swell = {mesh.params.swellPeriod, mesh.params.swellTheta,
+                                  std::max(mesh.params.swellSpread, 1.f), elapsedSeconds};
+                context_->queue.WriteBuffer(cascade.uniforms, 0, &uniforms, sizeof(uniforms));
+                SeaSignature signature;
+                signature.size = cascade.size;
+                signature.values = {uniforms.sea[0], uniforms.sea[1], uniforms.sea[2], uniforms.sea[3],
+                                    uniforms.band[0], uniforms.band[1], uniforms.band[2], uniforms.band[3],
+                                    uniforms.swell[0], uniforms.swell[1], uniforms.swell[2]};
+                signature.shortWave = mesh.shortWaveSpectrumOn();
+                if (!(signature == cascade.signature)) {
+                    cascade.signature = signature;
+                    cascade.spectrumDirty = true;
+                }
+                pass.SetBindGroup(0, cascade.spectrumGroup);
+                if (cascade.spectrumDirty) {
+                    pass.SetPipeline(buildSpectrumPipeline_);
+                    pass.DispatchWorkgroups((cascade.size + 7u) / 8u, (cascade.size + 7u) / 8u);
+                    cascade.spectrumDirty = false;
+                }
+                const auto& external = mesh.externalCascades[i];
+                const auto cells = std::size_t(cascade.size) * cascade.size;
+                const bool supplied = external.dim == cascade.size && external.height.size() >= cells * 2u &&
+                                      external.disp.size() >= cells * 2u;
+                if (supplied) {
+                    context_->queue.WriteBuffer(cascade.height, 0, external.height.data(), cells * 8u);
+                    context_->queue.WriteBuffer(cascade.displacement, 0, external.disp.data(), cells * 8u);
+                } else {
+                    pass.SetPipeline(evolvePipeline_);
+                    pass.DispatchWorkgroups((cascade.size + 7u) / 8u, (cascade.size + 7u) / 8u);
+                    auto& pipelines = fft(cascade.size);
+                    pass.SetBindGroup(0, cascade.fftGroup);
+                    pass.SetPipeline(pipelines.horizontal);
+                    pass.DispatchWorkgroups(cascade.size);
+                    pass.SetPipeline(pipelines.vertical);
+                    pass.DispatchWorkgroups(cascade.size);
+                }
+            }
+            pass.End();
+
+            DisplaceUniforms displacement{};
+            const auto geometry = state->mesh->geometry();
+            const auto* position = geometry ? geometry->getAttribute("position") : nullptr;
+            const auto vertexCount = position && state->positionBuffer && state->displaceGroup
+                    ? static_cast<std::uint32_t>(position->count()) : 0u;
+            displacement.counts = {vertexCount, mesh.lod.slots, state->cascades[0].size, state->cascades[1].size};
+            displacement.moreCounts = {state->cascades[2].size, state->mask, mesh.gridWidth, mesh.gridDepth};
+            float halfX = mesh.lod.halfX;
+            float halfZ = mesh.lod.halfZ;
+            float centreX = 0.f, centreZ = 0.f;
+            if (!(halfX > 0.f) || !(halfZ > 0.f)) {
+                halfX = halfZ = std::max(mesh.warp.halfRange, mesh.params.tileSize0 * 0.5f);
+                centreX = mesh.warp.centerX;
+                centreZ = mesh.warp.centerZ;
+            } else if (mesh.warp.halfRange > 0.f) {
+                // Until the WebGPU backend has the Vulkan CDLOD table, keep
+                // Ocean::create's fixed patch topology useful by applying its
+                // documented cubic focus warp around the vessel/camera.
+                centreX = mesh.warp.centerX;
+                centreZ = mesh.warp.centerZ;
+            }
+            displacement.extent = {halfX, halfZ, centreX, centreZ};
+            displacement.waves = {mesh.params.tileSize0, mesh.params.tileSize1, mesh.params.tileSize2,
+                                  mesh.params.waveScale};
+            const float finest = std::max(DisplacedMesh::lodFinest(mesh.params.tileSize1, mesh.params.tileSize2), 0.02f);
+            const auto& hull = mesh.hullExclusion;
+            displacement.shape = {mesh.effectiveChoppiness(), finest, hull.halfLength > 0.f ? 1.f : 0.f,
+                                  mesh.warp.halfRange > 0.f ? std::clamp(mesh.warp.coefA, 0.f, 1.f) : -1.f};
+            displacement.hull0 = {hull.centerX, hull.centerZ, hull.halfLength, hull.halfBeam};
+            displacement.hull1 = {hull.sinYaw, hull.cosYaw, hull.centerY, hull.sternBeam};
+            displacement.hull2 = {hull.pitch, hull.roll, mesh.hullContactOn() ? 1.f : 0.f, 0.f};
+            context_->queue.WriteBuffer(state->displaceUniforms, 0, &displacement, sizeof(displacement));
+            if (state->displaceGroup && vertexCount > 0) {
+                passDescriptor.label = "threepp ocean vertex displacement";
+                auto displacePass = encoder.BeginComputePass(&passDescriptor);
+                displacePass.SetPipeline(displacePipeline_);
+                displacePass.SetBindGroup(0, state->displaceGroup);
+                displacePass.DispatchWorkgroups((vertexCount + 63u) / 64u);
+                displacePass.End();
+            }
+            if (mesh.wantsHeightReadback) scheduleReadback(encoder, *state);
+        }
+    }
+
+    void Oceans::scheduleReadback(wgpu::CommandEncoder& encoder, State& state) {
+        for (std::size_t attempt = 0; attempt < state.readbacks.size(); ++attempt) {
+            auto& slot = state.readbacks[state.nextReadback];
+            state.nextReadback = (state.nextReadback + 1u) % state.readbacks.size();
+            if (slot.busy) continue;
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                if ((state.mask & (1u << i)) == 0u) continue;
+                const auto bytes = std::uint64_t(state.cascades[i].size) * state.cascades[i].size * 8u;
+                encoder.CopyBufferToBuffer(state.cascades[i].height, 0, slot.buffer,
+                                           state.readbackOffsets[2u * i], bytes);
+                encoder.CopyBufferToBuffer(state.cascades[i].displacement, 0, slot.buffer,
+                                           state.readbackOffsets[2u * i + 1u], bytes);
+            }
+            slot.busy = true;
+            slot.pendingMap = true;
+            return;
+        }
+    }
+
+    void Oceans::afterSubmit() {
+        for (const auto& state: jobs_) {
+            for (auto& slot: state->readbacks) {
+                if (!slot.pendingMap) continue;
+                slot.pendingMap = false;
+                auto* slotPtr = &slot;
+                auto weakAlive = std::weak_ptr<int>(alive_);
+                slot.buffer.MapAsync(wgpu::MapMode::Read, 0, state->readbackBytes,
+                                     wgpu::CallbackMode::AllowSpontaneous,
+                                     [this, weakAlive, state, slotPtr](wgpu::MapAsyncStatus status,
+                                                                       wgpu::StringView message) {
+                    if (weakAlive.expired()) return;
+                    if (status != wgpu::MapAsyncStatus::Success) {
+                        std::cerr << "WebGPU ocean readback failed: " << toString(message) << '\n';
+                        slotPtr->busy = false;
+                        return;
+                    }
+                    auto owner = state->owner.lock();
+                    auto* mesh = owner ? dynamic_cast<DisplacedMesh*>(owner.get()) : nullptr;
+                    const auto* mapped = static_cast<const std::uint8_t*>(
+                            slotPtr->buffer.GetConstMappedRange(0, state->readbackBytes));
+                    if (mesh && mapped) {
+                        for (std::uint32_t i = 0; i < 3; ++i) {
+                            if ((state->mask & (1u << i)) == 0u) continue;
+                            const auto n = state->cascades[i].size;
+                            const auto floats = std::size_t(n) * n * 2u;
+                            auto& field = mesh->heightFields[i];
+                            field.dim = n;
+                            field.tileSize = state->cascades[i].tile;
+                            field.data.resize(floats);
+                            field.disp.resize(floats);
+                            std::memcpy(field.data.data(), mapped + state->readbackOffsets[2u * i], floats * sizeof(float));
+                            std::memcpy(field.disp.data(), mapped + state->readbackOffsets[2u * i + 1u], floats * sizeof(float));
+                        }
+                        ++readbacksCompleted_;
+                    }
+                    slotPtr->buffer.Unmap();
+                    slotPtr->busy = false;
+                });
+            }
+        }
+    }
+
+    void Oceans::sweep(std::uint64_t frame) {
+        for (auto it = states_.begin(); it != states_.end();) {
+            if (it->second->lastUsed + Resources::kEvictAfterFrames < frame) it = states_.erase(it);
+            else ++it;
+        }
+    }
+
+    std::size_t Oceans::cascadeCount() const {
+        std::size_t count = 0;
+        for (const auto& [_, state]: states_) count += std::popcount(state->mask);
+        return count;
+    }
+
+}// namespace threepp::webgpu

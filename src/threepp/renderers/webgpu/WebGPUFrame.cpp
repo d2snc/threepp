@@ -6,11 +6,13 @@
 #include "threepp/lights/DirectionalLight.hpp"
 #include "threepp/lights/HemisphereLight.hpp"
 #include "threepp/materials/MeshBasicMaterial.hpp"
+#include "threepp/materials/MeshPhysicalMaterial.hpp"
 #include "threepp/materials/MeshStandardMaterial.hpp"
 #include "threepp/materials/SpriteMaterial.hpp"
 #include "threepp/math/Matrix3.hpp"
 #include "threepp/math/Sphere.hpp"
 #include "threepp/objects/Group.hpp"
+#include "threepp/objects/DisplacedMesh.hpp"
 #include "threepp/objects/InstancedMesh.hpp"
 #include "threepp/objects/LOD.hpp"
 #include "threepp/objects/Line.hpp"
@@ -141,13 +143,14 @@ namespace threepp::webgpu {
     }// namespace
 
     void FrameRenderer::create(Context& context, Pipelines& pipelines, Resources& resources, Environment& environment,
-                               Shadows& shadows) {
+                               Shadows& shadows, Oceans& oceans) {
         reset();
         context_ = &context;
         pipelines_ = &pipelines;
         resources_ = &resources;
         environment_ = &environment;
         shadows_ = &shadows;
+        oceans_ = &oceans;
         wgpu::BufferDescriptor descriptor{};
         descriptor.label = "threepp frame uniforms";
         descriptor.size = sizeof(FrameUniforms);
@@ -157,6 +160,7 @@ namespace threepp::webgpu {
 
     void FrameRenderer::reset() {
         opaque_.clear();
+        water_.clear();
         transparent_.clear();
         screen_.clear();
         casters_.clear();
@@ -183,6 +187,7 @@ namespace threepp::webgpu {
         resources_ = nullptr;
         environment_ = nullptr;
         shadows_ = nullptr;
+        oceans_ = nullptr;
         scene_ = nullptr;
     }
 
@@ -196,6 +201,7 @@ namespace threepp::webgpu {
         settings_ = settings;
         frame_ = frame;
         opaque_.clear();
+        water_.clear();
         transparent_.clear();
         screen_.clear();
         casters_.clear();
@@ -453,7 +459,12 @@ namespace threepp::webgpu {
             DrawItem item;
             if (!makeItem(material, start, count, item)) return;
             item.z = z;
-            (material->transparent ? transparent_ : opaque_).push_back(item);
+            if (auto* physical = dynamic_cast<MeshPhysicalMaterial*>(material); physical && physical->transmission > 0.f) {
+                item.physicalTransmission = true;
+                water_.push_back(item);
+            } else {
+                (material->transparent ? transparent_ : opaque_).push_back(item);
+            }
         });
     }
 
@@ -485,7 +496,7 @@ namespace threepp::webgpu {
         using namespace material_bits;
         std::array<Texture*, 6> maps{};
         if (auto* m = dynamic_cast<MaterialWithMap*>(&material)) maps[0] = m->map.get();
-        if (uniforms.flags[0] == kStandard) {
+        if (uniforms.flags[0] != kBasic) {
             if (auto* m = dynamic_cast<MaterialWithNormalMap*>(&material)) maps[1] = m->normalMap.get();
             if (auto* m = dynamic_cast<MaterialWithRoughness*>(&material)) maps[2] = m->roughnessMap.get();
             if (auto* m = dynamic_cast<MaterialWithMetalness*>(&material)) maps[3] = m->metalnessMap.get();
@@ -563,17 +574,19 @@ namespace threepp::webgpu {
         if (auto it = materialOffsets_.find(attributeKey); it != materialOffsets_.end()) {
             item.materialOffset = it->second;
             MaterialUniforms unused{};
-            unused.flags[0] = dynamic_cast<MeshBasicMaterial*>(&material) ? kBasic : kStandard;
+            unused.flags[0] = dynamic_cast<MeshBasicMaterial*>(&material) ? kBasic :
+                                      dynamic_cast<MeshPhysicalMaterial*>(&material) ? kPhysical : kStandard;
             item.textures = materialTextures(material, unused, *item.geometry);
             return;
         }
         MaterialUniforms uniforms{};
         const bool basic = dynamic_cast<MeshBasicMaterial*>(&material) != nullptr;
+        const auto* physical = dynamic_cast<MeshPhysicalMaterial*>(&material);
         const bool standard = dynamic_cast<MeshStandardMaterial*>(&material) != nullptr;
         if (!basic && !standard) {
             warnOnce(material.type() + " is drawn as MeshStandardMaterial by the WebGPU backend");
         }
-        uniforms.flags[0] = basic ? kBasic : kStandard;
+        uniforms.flags[0] = basic ? kBasic : physical ? kPhysical : kStandard;
         if (auto* colored = dynamic_cast<MaterialWithColor*>(&material)) {
             uniforms.color = vec4(colored->color, material.opacity);
         } else {
@@ -602,6 +615,15 @@ namespace threepp::webgpu {
             }
         }
         uniforms.extra = {normalScale.x, normalScale.y, envIntensity, 0.04f};
+        if (physical) {
+            const float r0 = (physical->ior - 1.f) / (physical->ior + 1.f);
+            uniforms.extra[3] = r0 * r0;
+            uniforms.physical = {physical->ior, physical->transmission, physical->thickness,
+                                 physical->attenuationDistance};
+            uniforms.attenuation = {physical->attenuationColor.r, physical->attenuationColor.g,
+                                    physical->attenuationColor.b, physical->scatterDistance};
+            uniforms.scatter = vec4(physical->scatterColor);
+        }
         std::uint32_t switches = 0;
         if (material.vertexColors && (item.buffers->attributes & HasColor)) switches |= kVertexColors;
         if (material.fog && fog_) switches |= kFog;
@@ -648,6 +670,7 @@ namespace threepp::webgpu {
 
     void FrameRenderer::prepareMesh(DrawItem& item) {
         if (!prepareGeometry(item)) return;
+        if (auto* ocean = dynamic_cast<DisplacedMesh*>(item.mesh)) oceans_->prepare(*ocean, *item.buffers);
         auto& mesh = *item.mesh;
         auto& material = *item.material;
 
@@ -666,7 +689,7 @@ namespace threepp::webgpu {
         key.colorWrite = material.colorWrite;
         key.blend = blendKey(material);
         key.writeMotion = !key.blend.enabled && material.depthWrite;
-        item.pipeline = pipelines_->mesh(key);
+        item.pipeline = item.physicalTransmission ? pipelines_->water(key) : pipelines_->mesh(key);
         item.pipelineKey = key.packed();
 
         prepareMaterial(item);
@@ -798,8 +821,10 @@ namespace threepp::webgpu {
 
     void FrameRenderer::prepare(std::uint64_t frame) {
         frame_ = frame;
+        oceans_->beginFrame(frame);
         resources_->beginUniforms();
         for (auto& item: opaque_) item.sprite ? prepareSprite(item, false) : prepareMesh(item);
+        for (auto& item: water_) prepareMesh(item);
         for (auto& item: transparent_) item.sprite ? prepareSprite(item, false) : prepareMesh(item);
         for (auto& item: screen_) prepareSprite(item, true);
         if (shadowPlan_.cascades > 0) {
@@ -900,12 +925,21 @@ namespace threepp::webgpu {
                 if (a.material != b.material) return a.material->id < b.material->id;
                 return a.z < b.z;
             });
+            std::stable_sort(water_.begin(), water_.end(), [](const DrawItem& a, const DrawItem& b) {
+                if (a.groupOrder != b.groupOrder) return a.groupOrder < b.groupOrder;
+                if (a.renderOrder != b.renderOrder) return a.renderOrder < b.renderOrder;
+                return a.z > b.z;
+            });
             std::stable_sort(transparent_.begin(), transparent_.end(), [](const DrawItem& a, const DrawItem& b) {
                 if (a.groupOrder != b.groupOrder) return a.groupOrder < b.groupOrder;
                 if (a.renderOrder != b.renderOrder) return a.renderOrder < b.renderOrder;
                 return a.z > b.z;
             });
         }
+    }
+
+    void FrameRenderer::encodeOceanCompute(wgpu::CommandEncoder& encoder, float elapsedSeconds) {
+        oceans_->encode(encoder, elapsedSeconds);
     }
 
     void FrameRenderer::bindGeometry(wgpu::RenderPassEncoder& pass, const DrawItem& item) {
@@ -983,6 +1017,14 @@ namespace threepp::webgpu {
         pass.SetBindGroup(0, frameBindGroup_);
         const wgpu::RenderPipeline* boundPipeline = nullptr;
         for (const auto& item: transparent_) drawItem(pass, item, boundPipeline);
+    }
+
+    void FrameRenderer::encodeWater(wgpu::RenderPassEncoder& pass,
+                                    const wgpu::BindGroup& transmissionSources) {
+        pass.SetBindGroup(0, frameBindGroup_);
+        pass.SetBindGroup(3, transmissionSources);
+        const wgpu::RenderPipeline* boundPipeline = nullptr;
+        for (const auto& item: water_) drawItem(pass, item, boundPipeline);
     }
 
     void FrameRenderer::encodeScreen(wgpu::RenderPassEncoder& pass) {

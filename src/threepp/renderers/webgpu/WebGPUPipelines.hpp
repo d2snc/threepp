@@ -101,6 +101,7 @@ namespace threepp::webgpu {
         void reset();
 
         wgpu::RenderPipeline mesh(const MeshPipelineKey& key);
+        wgpu::RenderPipeline water(const MeshPipelineKey& key);
         wgpu::RenderPipeline shadow(const ShadowPipelineKey& key);
         wgpu::RenderPipeline sprite(const SpritePipelineKey& key);
         wgpu::RenderPipeline sky();
@@ -124,6 +125,7 @@ namespace threepp::webgpu {
         wgpu::BindGroupLayout presentLayout;
         wgpu::BindGroupLayout temporalLayout;
         wgpu::BindGroupLayout rainLayout;// scene depth + the rain shaders' uniforms
+        wgpu::BindGroupLayout waterLayout;// copied opaque colour/depth for physical transmission
         wgpu::BindGroupLayout prefilterLayout;
         wgpu::BindGroupLayout shLayout;
 
@@ -133,12 +135,13 @@ namespace threepp::webgpu {
         wgpu::ShaderModule meshModule_, spriteModule_, skyModule_, presentModule_, mipmapModule_;
         wgpu::ShaderModule temporalModule_, rainMediumModule_, rainStreakModule_;
         wgpu::ShaderModule prefilterModule_, brdfModule_, shModule_, sensorModule_;
-        wgpu::PipelineLayout meshPipelineLayout_, shadowPipelineLayout_, spritePipelineLayout_, skyPipelineLayout_;
+        wgpu::PipelineLayout meshPipelineLayout_, waterPipelineLayout_, shadowPipelineLayout_, spritePipelineLayout_, skyPipelineLayout_;
         wgpu::PipelineLayout presentPipelineLayout_, temporalPipelineLayout_, rainPipelineLayout_;
         wgpu::PipelineLayout mipmapPipelineLayout_, prefilterPipelineLayout_;
         wgpu::PipelineLayout brdfPipelineLayout_, shPipelineLayout_;
 
         std::unordered_map<std::uint64_t, wgpu::RenderPipeline> meshPipelines_;
+        std::unordered_map<std::uint64_t, wgpu::RenderPipeline> waterPipelines_;
         std::unordered_map<std::uint64_t, wgpu::RenderPipeline> shadowPipelines_;
         std::unordered_map<std::uint64_t, wgpu::RenderPipeline> spritePipelines_;
         std::unordered_map<std::uint32_t, wgpu::RenderPipeline> presentPipelines_;

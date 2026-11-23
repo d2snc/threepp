@@ -770,6 +770,7 @@ if (THREEPP_WITH_WEBGPU)
             "threepp/renderers/webgpu/WebGPUContext.hpp"
             "threepp/renderers/webgpu/WebGPUEnvironment.hpp"
             "threepp/renderers/webgpu/WebGPUFrame.hpp"
+            "threepp/renderers/webgpu/WebGPUOcean.hpp"
             "threepp/renderers/webgpu/WebGPUPipelines.hpp"
             "threepp/renderers/webgpu/WebGPURain.hpp"
             "threepp/renderers/webgpu/WebGPUResources.hpp"
@@ -782,6 +783,7 @@ if (THREEPP_WITH_WEBGPU)
             "threepp/renderers/webgpu/WebGPUContext.cpp"
             "threepp/renderers/webgpu/WebGPUEnvironment.cpp"
             "threepp/renderers/webgpu/WebGPUFrame.cpp"
+            "threepp/renderers/webgpu/WebGPUOcean.cpp"
             "threepp/renderers/webgpu/WebGPUPipelines.cpp"
             "threepp/renderers/webgpu/WebGPURain.cpp"
             "threepp/renderers/webgpu/WebGPURenderer.cpp"
@@ -1069,8 +1071,8 @@ if (THREEPP_WITH_WEBGPU)
     # The WGSL of the WebGPU backend, embedded the same way: one custom command
     # per file, so editing a .wgsl re-embeds it on the next build.
     set(webgpuShaderNames
-            brdf_lut common env_prefilter env_sh frame mesh mipmap present rain_medium rain_streaks sensor_bvh sky
-            sprite taa_resolve)
+            brdf_lut common env_prefilter env_sh frame mesh mipmap ocean_displace ocean_ifft ocean_spectrum present
+            rain_medium rain_streaks sensor_bvh sky sprite taa_resolve)
     foreach (shaderName ${webgpuShaderNames})
         set(wgslIn "${CMAKE_CURRENT_SOURCE_DIR}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl")
         set(wgslOut "${generatedSourcesDir}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl.hpp")

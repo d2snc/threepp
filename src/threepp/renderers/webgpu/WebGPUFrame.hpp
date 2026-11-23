@@ -9,6 +9,7 @@
 #define THREEPP_WEBGPU_FRAME_HPP
 
 #include "WebGPUEnvironment.hpp"
+#include "WebGPUOcean.hpp"
 #include "WebGPUShadows.hpp"
 #include "WebGPUUniforms.hpp"
 
@@ -73,6 +74,7 @@ namespace threepp::webgpu {
         float radius = -1.f;
         // Filled by prepare().
         bool ready = false;
+        bool physicalTransmission = false;
         wgpu::RenderPipeline pipeline;
         std::uint64_t pipelineKey = 0;
         wgpu::BindGroup textures;
@@ -86,7 +88,7 @@ namespace threepp::webgpu {
 
     public:
         void create(Context& context, Pipelines& pipelines, Resources& resources, Environment& environment,
-                    Shadows& shadows);
+                    Shadows& shadows, Oceans& oceans);
         void reset();
 
         // Walks the scene and fills the frame uniforms and draw lists.
@@ -96,20 +98,23 @@ namespace threepp::webgpu {
         void setShadows(const ShadowPlan& plan);
         // Uploads what the draws reference and packs their uniforms.
         void prepare(std::uint64_t frame);
+        void encodeOceanCompute(wgpu::CommandEncoder& encoder, float elapsedSeconds);
         void encodeShadow(wgpu::RenderPassEncoder& pass, std::uint32_t cascade);
         // Opaque objects and the sky, then the blended ones: two calls so a
         // pass that reads the opaque image (the rain medium) can run between.
         void encodeOpaque(wgpu::RenderPassEncoder& pass);
+        void encodeWater(wgpu::RenderPassEncoder& pass, const wgpu::BindGroup& transmissionSources);
         void encodeTransparent(wgpu::RenderPassEncoder& pass);
         void encodeScreen(wgpu::RenderPassEncoder& pass);
         void sweep(std::uint64_t frame);
 
         [[nodiscard]] bool hasScreenSprites() const { return !screen_.empty(); }
         [[nodiscard]] bool hasTransparent() const { return !transparent_.empty(); }
+        [[nodiscard]] bool hasWater() const { return !water_.empty(); }
         // scene.background as a colour, which three.js clears with (and clears
         // even when autoClear is off).
         [[nodiscard]] bool backgroundColor(Color& color) const;
-        [[nodiscard]] std::size_t drawCount() const { return opaque_.size() + transparent_.size() + screen_.size(); }
+        [[nodiscard]] std::size_t drawCount() const { return opaque_.size() + water_.size() + transparent_.size() + screen_.size(); }
         [[nodiscard]] std::size_t shadowDrawCount() const { return shadowDraws_; }
 
         // The first visible DirectionalLight with castShadow when the settings
@@ -137,6 +142,7 @@ namespace threepp::webgpu {
         Resources* resources_ = nullptr;
         Environment* environment_ = nullptr;
         Shadows* shadows_ = nullptr;
+        Oceans* oceans_ = nullptr;
 
         FrameSettings settings_;
         FrameUniforms uniforms_{};
@@ -151,6 +157,7 @@ namespace threepp::webgpu {
         std::uint32_t shadowLightSlot_ = 0;
 
         std::vector<DrawItem> opaque_;
+        std::vector<DrawItem> water_;
         std::vector<DrawItem> transparent_;
         std::vector<DrawItem> screen_;
         std::vector<DrawItem> casters_;

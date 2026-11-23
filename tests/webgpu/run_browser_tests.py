@@ -578,6 +578,12 @@ def test_rain(s: Session):
     return s.verdict(timeout=150)
 
 
+@case("webgpu_test_ocean", "three Phillips/JONSWAP FFT cascades displace the grid and asynchronously feed sampleHeight")
+def test_ocean(s: Session):
+    s.goto("webgpu_test_ocean.html")
+    return s.verdict(timeout=180)
+
+
 @case("webgpu_smoke_present", "webgpu_smoke presents to the canvas, OrbitControls follow a drag, Shift+F goes fullscreen")
 def test_smoke_present(s: Session):
     s.goto("webgpu_smoke.html")

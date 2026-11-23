@@ -65,7 +65,7 @@ size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canv
 
 | Supported                                                         | Notes                                                                 |
 |-------------------------------------------------------------------|-----------------------------------------------------------------------|
-| `MeshStandardMaterial`, `MeshPhysicalMaterial`                    | three.js GGX / Smith-GGX correlated / Schlick / Lambert, multiscatter IBL; color, opacity, transparent, alphaTest, side, vertexColors, map, roughnessMap (G), metalnessMap (B), normalMap + normalScale (tangents, else derivatives), emissive + emissiveMap + emissiveIntensity, aoMap (uv2 or uv), envMapIntensity, flatShading, texture offset/repeat/rotation. Physical extensions (clearcoat, sheen, transmission, iridescence) are not drawn. |
+| `MeshStandardMaterial`, `MeshPhysicalMaterial`                    | three.js GGX / Smith-GGX correlated / Schlick / Lambert, multiscatter IBL; color, opacity, transparent, alphaTest, side, vertexColors, map, roughnessMap (G), metalnessMap (B), normalMap + normalScale (tangents, else derivatives), emissive + emissiveMap + emissiveIntensity, aoMap (uv2 or uv), envMapIntensity, flatShading, texture offset/repeat/rotation. Physical volume transmission uses the copied opaque colour/depth, IOR/Fresnel and Beer–Lambert attenuation; clearcoat, sheen and iridescence are not drawn yet. |
 | `MeshBasicMaterial`                                               | color, map, vertexColors, opacity, aoMap                              |
 | other material types                                              | drawn as `MeshStandardMaterial`, with a one-time console warning      |
 | `Mesh`, `InstancedMesh`                                           | indexed or not, geometry groups and drawRange, instance matrices and colours, frustum culling, layers, renderOrder |
@@ -74,11 +74,14 @@ size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canv
 | `scene.environment`                                               | equirectangular texture, prefiltered on the GPU once per texture version (GGX mip chain, SH irradiance, split-sum table) |
 | `scene.background`                                                | `Color`, or an equirectangular texture with `backgroundBlurriness`, `backgroundIntensity` and `backgroundRotation` |
 | `Fog`, `FogExp2`                                                  | three.js formulas, on meshes and world sprites                        |
+| `DisplacedMesh`, `Ocean`                                         | three Phillips/JONSWAP cascades, Stockham IFFT, bicubic displacement, hull exclusion and a four-slot asynchronous height/displacement mirror for `sampleHeight()` |
+| cascaded shadows, TAA/upscaling, rain and ImGui                   | four sun cascades; dynamic scale 0.35–1.0; temporal resolve and sharpening; rain medium/streaks; overlay callback for Dear ImGui |
 | `readRGBPixels`, `writeFramebuffer`, `captureAsync`               | the tone-mapped output; `readRGBPixels` blocks through ASYNCIFY, `captureAsync` delivers on a later frame |
 
-Not drawn yet: shadows, render targets, lines, points, skinned meshes, cube-map environments and
-per-material `envMap` (the scene environment is used), clipping planes. Shadows, dynamic resolution
-with temporal resolve, ImGui and rain are the next steps of the USV port, as is the FFT ocean.
+Not drawn yet: render targets, lines, points, skinned meshes, cube-map environments and per-material
+`envMap` (the scene environment is used), clipping planes, wake/ripple fields and the Vulkan ocean's
+shore-refraction/foam extensions. The browser sensor BVH is live; procedural FFT-ocean ray hits are
+the next sensor-parity step.
 
 ## Device loss
 
