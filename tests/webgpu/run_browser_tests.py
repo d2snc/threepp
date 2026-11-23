@@ -529,6 +529,55 @@ def test_sensors(s: Session):
     return s.verdict(timeout=120)
 
 
+@case("webgpu_test_shadows", "sun shadow cascades: a box darkens the plane it shadows; castShadow, receiveShadow and "
+                             "shadowMap().enabled switch it; a caster outside the view still shadows")
+def test_shadows(s: Session):
+    s.goto("webgpu_test_shadows.html")
+    return s.verdict(timeout=150)
+
+
+@case("webgpu_test_temporal", "temporal resolve at render scale 0.5: output size, converged frames, no ghost, "
+                              "history restarts, identical frames with it off")
+def test_temporal(s: Session):
+    s.goto("webgpu_test_temporal.html")
+    return s.verdict(timeout=150)
+
+
+@case("webgpu_test_render_scale", "injected 50 ms frames take the render scale down to 0.35, 10 ms up to 1.0, "
+                                  "33 ms (the default target) hold it")
+def test_render_scale(s: Session):
+    s.goto("webgpu_test_render_scale.html")
+    return s.verdict(timeout=150)
+
+
+@case("webgpu_test_imgui", "Dear ImGui on WebGPU: the window's pixels, the font atlas texture protocol, "
+                           "WantCaptureMouse over the window and not beside it")
+def test_imgui(s: Session):
+    s.goto("webgpu_test_imgui.html")
+    details = s.verdict(timeout=150)
+    # The page's ImGui window: (40, 40), 240 x 160 canvas pixels of 480 x 320.
+    rect = s.canvas_rect()
+    sx, sy = rect["width"] / 480.0, rect["height"] / 320.0
+    inside = (rect["x"] + 160 * sx, rect["y"] + 130 * sy)
+    outside = (rect["x"] + 400 * sx, rect["y"] + 280 * sy)
+    s.mouse("mouseMoved", *inside, button="none", buttons=0)
+    s.wait_for("window.__threeppImgui && window.__threeppImgui.wantCaptureMouse", 30,
+               describe="io.WantCaptureMouse with the mouse over the ImGui window")
+    s.mouse("mouseMoved", *outside, button="none", buttons=0)
+    s.wait_for("window.__threeppImgui && !window.__threeppImgui.wantCaptureMouse", 30,
+               describe="io.WantCaptureMouse false with the mouse beside the window")
+    state = json.loads(s.eval("JSON.stringify(window.__threeppImgui)"))
+    checks = len(details.get("passed", [])) if isinstance(details, dict) else 0
+    return f"{checks} page checks passed; WantCaptureMouse true over the window, false beside it (mouse {state['mouse']})"
+
+
+@case("webgpu_test_rain", "rain: no cells and no streaks change no pixel, a cell dims what is behind it, "
+                          "streaks change pixels near the camera")
+def test_rain(s: Session):
+    s.goto("webgpu_test_rain.html")
+    return s.verdict(timeout=150)
+
+
 @case("webgpu_smoke_present", "webgpu_smoke presents to the canvas, OrbitControls follow a drag, Shift+F goes fullscreen")
 def test_smoke_present(s: Session):
     s.goto("webgpu_smoke.html")
