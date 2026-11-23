@@ -851,6 +851,7 @@ if (THREEPP_WITH_VULKAN OR THREEPP_WITH_WEBGPU)
             "threepp/objects/DisplacedMesh.hpp"
             "threepp/objects/Ocean.hpp"
             "threepp/extras/marine/VesselWash.hpp"
+            "threepp/extras/marine/UsvRig.hpp"
     )
     list(APPEND sources
             "threepp/helpers/ImagingSonar.cpp"
@@ -858,6 +859,7 @@ if (THREEPP_WITH_VULKAN OR THREEPP_WITH_WEBGPU)
             "threepp/objects/DisplacedMesh.cpp"
             "threepp/objects/Ocean.cpp"
             "threepp/extras/marine/VesselWash.cpp"
+            "threepp/extras/marine/UsvRig.cpp"
     )
 endif ()
 

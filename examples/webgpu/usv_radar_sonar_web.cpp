@@ -1,0 +1,411 @@
+#include "threepp/cameras/PerspectiveCamera.hpp"
+#include "threepp/canvas/Canvas.hpp"
+#include "threepp/core/Clock.hpp"
+#include "threepp/extras/marine/UsvRig.hpp"
+#include "threepp/extras/terrain/GeoScene.hpp"
+#include "threepp/geometries/CylinderGeometry.hpp"
+#include "threepp/helpers/ImagingSonar.hpp"
+#include "threepp/helpers/MarineRadar.hpp"
+#include "threepp/loaders/GLTFLoader.hpp"
+#include "threepp/materials/MeshStandardMaterial.hpp"
+#include "threepp/objects/Mesh.hpp"
+#include "threepp/objects/Ocean.hpp"
+#include "threepp/renderers/WebGPURenderer.hpp"
+#include "threepp/scenes/Scene.hpp"
+
+#include <emscripten.h>
+#include <emscripten/html5.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <vector>
+
+using namespace threepp;
+
+namespace {
+
+    constexpr float PI = 3.14159265358979323846f;
+    constexpr std::uint32_t ID_SEA = 60001;
+    constexpr std::uint32_t ID_OWN = 60002;
+    constexpr std::uint32_t ID_OTTERX = 60010;
+    constexpr std::uint32_t ID_OTTER = 60011;
+    constexpr std::uint32_t ID_WRECK = 60030;
+
+    EM_JS(double, queryNumber, (const char* key, double fallback), {
+        const value = new URLSearchParams(location.search).get(UTF8ToString(key));
+        if (value === null || value.length === 0) return fallback;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : fallback;
+    });
+
+    EM_JS(int, queryFlag, (const char* key), {
+        const value = new URLSearchParams(location.search).get(UTF8ToString(key));
+        return value !== null && value !== '0' && value !== 'false';
+    });
+
+    EM_JS(void, createUsvHud, (), {
+        const style = document.createElement('style');
+        style.textContent = '#usv-status{position:fixed;left:14px;top:14px;z-index:20;color:#dceaf2;background:rgba(4,17,25,.82);border:1px solid #5e7682;border-radius:5px;padding:10px 12px;font:13px/1.45 monospace;white-space:pre;pointer-events:none}' +
+          '.usv-panel{position:fixed;right:14px;z-index:20;background:#031016;border:1px solid #5e7682;max-width:42vw;height:auto}' +
+          '#usv-ppi{top:14px;width:min(420px,36vw)}#usv-fan{bottom:14px;width:min(520px,42vw)}' +
+          '#usv-error{position:fixed;inset:0;z-index:50;display:none;place-items:center;background:#0a1318;color:#f3d9d9;font:16px sans-serif;padding:10vw;text-align:center}';
+        document.head.appendChild(style);
+        const status = document.createElement('div'); status.id = 'usv-status';
+        const ppi = document.createElement('canvas'); ppi.id = 'usv-ppi'; ppi.className = 'usv-panel';
+        const fan = document.createElement('canvas'); fan.id = 'usv-fan'; fan.className = 'usv-panel';
+        const error = document.createElement('div'); error.id = 'usv-error';
+        document.body.append(status, ppi, fan, error);
+    });
+
+    EM_JS(void, updateUsvStatus,
+          (double speed, double heading, int autopilot, double fps, double scale,
+           int radarScans, int sonarPings, const char* rendererStatus), {
+        const node = document.getElementById('usv-status');
+        if (!node) return;
+        node.textContent = `MARINER  ${(speed / 0.5144).toFixed(1)} kn  ${heading.toFixed(1).padStart(5)} deg  ${autopilot ? 'AUTOPILOT' : 'MANUAL'}\n` +
+          `WebGPU  ${fps.toFixed(0)} fps  escala ${scale.toFixed(2)}  ${UTF8ToString(rendererStatus)}\n` +
+          `radar ${radarScans} leituras  |  sonar ${sonarPings} pings\n` +
+          `W/S throttle  A/D leme  P piloto  N norte  L labels  M multipath  1-4 alcance`;
+    });
+
+    EM_JS(void, updateUsvPanel, (int panel, const std::uint8_t* rgba, int width, int height), {
+        const canvas = document.getElementById(panel === 0 ? 'usv-ppi' : 'usv-fan');
+        if (!canvas || !rgba || width <= 0 || height <= 0) return;
+        if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+        const bytes = HEAPU8.slice(rgba, rgba + width * height * 4);
+        canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer), width, height), 0, 0);
+    });
+
+    EM_JS(void, showUsvError, (const char* message), {
+        const node = document.getElementById('usv-error');
+        if (node) { node.style.display = 'grid'; node.textContent = UTF8ToString(message); }
+    });
+
+    EM_JS(void, finishUsvShot, (const char* screenshot, double time, double x, double y, double z,
+                                double heading, int radarScans, int sonarPings), {
+        const download = (blob, name) => {
+            const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+            document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        };
+        const path = UTF8ToString(screenshot);
+        if (FS.analyzePath(path).exists) download(new Blob([FS.readFile(path)], {type:'image/png'}), 'usv.png');
+        for (const [id, name] of [['usv-ppi','usv_ppi.png'], ['usv-fan','usv_sonar.png']]) {
+            const canvas = document.getElementById(id); if (canvas) canvas.toBlob(blob => download(blob, name), 'image/png');
+        }
+        const truth = {time, vessel:{position:[x,y,z], heading_deg:heading}, radar:{scans_collected:radarScans},
+                       sonar:{pings:sonarPings}};
+        download(new Blob([JSON.stringify(truth, null, 2)], {type:'application/json'}), 'usv_truth.json');
+    });
+
+    float wrap(float value) {
+        value = std::fmod(value + PI, 2.f * PI);
+        if (value < 0) value += 2.f * PI;
+        return value - PI;
+    }
+
+    void tag(Object3D& root, WebGPURenderer& renderer, std::uint32_t id) {
+        root.traverse([&](Object3D& object) {
+            if (dynamic_cast<Mesh*>(&object)) renderer.setObjectInstanceId(object, id);
+        });
+    }
+
+    struct HarbourLoop {
+        std::vector<Vector3> points;
+        std::vector<float> lengths;
+        float total = 0;
+
+        explicit HarbourLoop(const terrain::GeoScene& terrain) {
+            auto contour = [&](float begin, float end, float dx, float z0, float z1, float dz) {
+                for (float x = begin; dx > 0 ? x <= end : x >= end; x += dx) {
+                    float z = z0;
+                    if (terrain.heightAt(x, z) >= -14.f) continue;
+                    while ((dz > 0 ? z + dz < z1 : z + dz > z1) && terrain.heightAt(x, z + dz) < -14.f) z += dz;
+                    points.emplace_back(x, 0, z);
+                }
+            };
+            contour(-200, 1000, 20, 700, 150, -2);
+            contour(1000, -200, -20, 800, 1250, 2);
+            if (points.size() < 4) {
+                points = {{220, 0, 640}, {850, 0, 650}, {850, 0, 950}, {220, 0, 950}};
+            }
+            auto raw = points;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                Vector3 mean;
+                for (int j = -2; j <= 2; ++j) mean.add(raw[(i + raw.size() + j) % raw.size()]);
+                points[i].copy(mean.multiplyScalar(0.2f));
+            }
+            lengths.assign(points.size() + 1u, 0.f);
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                total += points[i].distanceTo(points[(i + 1u) % points.size()]);
+                lengths[i + 1u] = total;
+            }
+        }
+
+        Vector3 at(float distance) const {
+            distance = std::fmod(distance, total);
+            if (distance < 0) distance += total;
+            const auto upper = std::upper_bound(lengths.begin(), lengths.end(), distance);
+            const std::size_t index = std::min<std::size_t>(points.size() - 1u,
+                                                             std::distance(lengths.begin(), upper) - 1);
+            const float span = std::max(1e-6f, lengths[index + 1u] - lengths[index]);
+            return Vector3(points[index]).lerp(points[(index + 1u) % points.size()],
+                                               (distance - lengths[index]) / span);
+        }
+
+        float nearest(const Vector3& position) const {
+            float best = std::numeric_limits<float>::infinity(), result = 0;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const float dx = position.x - points[i].x, dz = position.z - points[i].z;
+                const float d = dx * dx + dz * dz;
+                if (d < best) { best = d; result = lengths[i]; }
+            }
+            return result;
+        }
+    };
+
+}// namespace
+
+int main() {
+    createUsvHud();
+    try {
+        constexpr int width = 1600, height = 900;
+        Canvas canvas(Canvas::Parameters{}.title("threepp — USV WebGPU").size(width, height).vsync(false));
+        WebGPURenderer renderer(canvas);
+        renderer.toneMapping = ToneMapping::ACESFilmic;
+        renderer.setClearColor(Color(0x7898ad));
+        const double requestedScale = queryNumber("renderScale", -1.0);
+        renderer.setRenderScale(requestedScale > 0 ? static_cast<float>(requestedScale) : 0.67f);
+
+        auto scene = Scene::create();
+        terrain::GeoSceneOptions terrainOptions;
+        terrainOptions.packDir = "/assets/aalesund";
+        terrainOptions.focus.set(430, 0, 690);
+        terrainOptions.scatter = false;
+        terrainOptions.forest = false;
+        terrainOptions.cars = false;
+        terrainOptions.cliffShell = false;
+        auto terrain = terrain::GeoScene::create(terrainOptions);
+        scene->add(terrain);
+
+        auto weather = std::make_shared<Weather>();
+        weather->windSpeed = 9.6f;
+        weather->windTheta = 0.5f;
+        weather->fetch = 8000.f;
+        if (queryFlag("rain")) weather->rain.push_back({{820, 0, 760}, {0, 0, 0}, 300, 1400, 30});
+
+        Ocean::Options oceanOptions;
+        oceanOptions.size = 4000;
+        oceanOptions.resolution = 512;
+        oceanOptions.windSpeed = weather->windSpeed;
+        oceanOptions.windTheta = weather->windTheta;
+        oceanOptions.fetch = weather->fetch;
+        oceanOptions.choppiness = 0.6f;
+        oceanOptions.tileSize1 = 40.6f;
+        oceanOptions.tileSize2 = 2.98f;
+        oceanOptions.fftSize = 512;
+        auto ocean = Ocean::create(oceanOptions);
+        ocean->setWeather(*weather);
+        scene->add(ocean);
+        renderer.setObjectInstanceId(*ocean, ID_SEA);
+
+        GLTFLoader loader;
+        auto marinerResult = loader.load("/assets/usv/mariner.glb");
+        auto otterXResult = loader.load("/assets/usv/otterx.glb");
+        auto otterResult = loader.load("/assets/usv/otter.glb");
+        if (!marinerResult || !otterXResult || !otterResult) throw std::runtime_error("failed to load USV GLB assets");
+        auto boat = marinerResult->scene;
+        auto otterX = otterXResult->scene;
+        auto otter = otterResult->scene;
+        tag(*boat, renderer, ID_OWN);
+        tag(*otterX, renderer, ID_OTTERX);
+        tag(*otter, renderer, ID_OTTER);
+        scene->add(boat);
+        scene->add(otterX);
+        scene->add(otter);
+
+        marine::UsvRig rig("mariner", "/assets/usv",
+                           [&](float x, float z, unsigned mask) { return ocean->sampleHeight(x, z, mask); });
+        rig.setDriveEnabled(true);
+        HarbourLoop route(*terrain);
+        float routeDistance = static_cast<float>(queryNumber("start", 760));
+        const auto initial = route.at(routeDistance);
+        const auto ahead = route.at(routeDistance + 10.f);
+        const float initialHeading = std::atan2(-(ahead.z - initial.z), ahead.x - initial.x);
+        rig.seat(initial.x, initial.z, initialHeading);
+        rig.place(*boat);
+
+        MarineRadarModel radarModel = queryFlag("array") ? MarineRadarModel::OpenArray4ft() :
+                                                            MarineRadarModel::Radome24in();
+        radarModel.minRange = 25;
+        radarModel.maxRange = 1852;
+        radarModel.rangeBins = 1024;
+        auto radar = std::make_shared<MarineRadar>(radarModel);
+        radar->weather = weather;
+        radar->materials.set(ID_SEA, RadarMaterial::Sea());
+        radar->materials.set(ID_OTTERX, RadarMaterial::Fibreglass());
+        radar->materials.set(ID_OTTER, RadarMaterial::Fibreglass());
+        if (auto* mount = boat->getObjectByName("radar")) mount->add(radar);
+        else { radar->position.set(-1.4f, 2.26f, 0); boat->add(radar); }
+
+        auto sonarModel = ImagingSonarModel::OculusM750d();
+        sonarModel.maxRange = 50;
+        sonarModel.rangeBins = 768;
+        sonarModel.water.temperature = 8;
+        sonarModel.water.salinity = 33;
+        sonarModel.surfaceY = 0;
+        sonarModel.surfaceRmsHeight = static_cast<float>(weather->significantWaveHeight() / 4.0);
+        auto sonar = std::make_shared<ImagingSonar>(sonarModel);
+        sonar->materials.set(ID_SEA, AcousticMaterial::SeaSurface());
+        sonar->materials.set(ID_WRECK, AcousticMaterial::Steel());
+        sonar->position.set(-0.38f, -0.122f, 0);
+        Euler sonarEuler(-24.f * PI / 180.f, -0.5f * PI, 0, Euler::YXZ);
+        sonar->quaternion.setFromEuler(sonarEuler);
+        boat->add(sonar);
+
+        auto rainMaterial = MeshStandardMaterial::create(
+                MeshStandardMaterial::Params{}.color(Color(0x71818a)).opacity(0.18f).transparent(true));
+        if (!weather->rain.empty()) {
+            auto rainVolume = Mesh::create(CylinderGeometry::create(900, 900, 1400, 48, 1, true), rainMaterial);
+            rainVolume->position.set(820, 700, 760);
+            scene->add(rainVolume);
+        }
+
+        PerspectiveCamera camera(48, canvas.aspect(), 0.2f, 9000);
+        camera.position.set(initial.x - 15, 7.5f, initial.z + 12);
+        camera.lookAt(initial);
+        canvas.onWindowResize([&](const WindowSize& size) {
+            renderer.setSize(size);
+            camera.aspect = size.aspect();
+            camera.updateProjectionMatrix();
+        });
+
+        RadarPpiDisplay ppi(420);
+        ppi.style.trailSeconds = 6;
+        SonarFanDisplay fan(520, 300);
+        SonarFrame sonarFrame;
+        bool haveSonarFrame = false;
+        bool autopilot = true, northUp = false, labels = false;
+        bool multipath = true, shotDone = false;
+        int rangeIndex = 2;
+        constexpr float rangesNm[] = {0.25f, 0.5f, 0.75f, 1.f};
+        float throttleIntegral = 0, simTime = 0, lastPing = -1;
+        const float shotTime = static_cast<float>(queryNumber("shot", 0));
+        double frameStarted = emscripten_get_now(), controllerSum = 0;
+        unsigned controllerFrames = 0;
+        Clock clock;
+
+        canvas.onKeyPressed([&](const KeyEvent& event) {
+            if (event.key == Key::P) autopilot = !autopilot;
+            else if (event.key == Key::N) northUp = !northUp;
+            else if (event.key == Key::L) labels = !labels;
+            else if (event.key == Key::M) multipath = !multipath;
+            else if (event.key >= Key::NUM_1 && event.key <= Key::NUM_4) rangeIndex = static_cast<int>(event.key) - static_cast<int>(Key::NUM_1);
+        });
+
+        canvas.animate([&] {
+            if (shotDone) return;
+            const double now = emscripten_get_now();
+            float dt = shotTime > 0 ? 1.f / 30.f : std::clamp(clock.getDelta(), 1.f / 240.f, 0.05f);
+            simTime += dt;
+            const bool manualInput = canvas.isKeyDown(Key::W) || canvas.isKeyDown(Key::S) ||
+                                     canvas.isKeyDown(Key::A) || canvas.isKeyDown(Key::D);
+            if (manualInput) autopilot = false;
+            if (autopilot) {
+                routeDistance = route.nearest(rig.position());
+                const auto target = route.at(routeDistance + 35.f);
+                const auto status = rig.readout();
+                const float heading = status.headingDeg * PI / 180.f;
+                const float wanted = std::atan2(-(target.z - rig.position().z), target.x - rig.position().x);
+                rig.setSteering(std::clamp(-1.4f * wrap(wanted - heading), -rig.steeringLimit(), rig.steeringLimit()));
+                const float error = 4.f - status.surgeSpeed;
+                throttleIntegral = std::clamp(throttleIntegral + 0.04f * dt * error, -0.2f, 0.4f);
+                rig.setThrottle(std::clamp(0.18f + throttleIntegral + 0.06f * error, 0.f, 0.7f));
+            } else {
+                if (canvas.isKeyDown(Key::W)) rig.setThrottle(rig.throttle() + 0.5f * dt);
+                if (canvas.isKeyDown(Key::S)) rig.setThrottle(rig.throttle() - 0.5f * dt);
+                const float steer = (canvas.isKeyDown(Key::D) ? 1.f : 0.f) - (canvas.isKeyDown(Key::A) ? 1.f : 0.f);
+                rig.setSteering(steer * rig.steeringLimit());
+            }
+            rig.advance(dt, std::max(1, static_cast<int>(std::ceil(dt * 240.f))));
+            rig.place(*boat);
+            ocean->warpToward(rig.position().x, rig.position().z, 0.07f);
+
+            const float trafficAngle = 0.012f * simTime + 1.f;
+            otterX->position.set(430 + 210 * std::cos(trafficAngle), 0.05f, 690 + 210 * std::sin(trafficAngle));
+            otterX->rotation.y = std::atan2(-std::cos(trafficAngle), -std::sin(trafficAngle));
+            const float shuttle = 0.5f * (1.f - std::cos(0.004f * simTime * 2.f * PI));
+            const auto otterPosition = route.at(route.total * 0.62f + 300.f * shuttle);
+            otter->position.set(otterPosition.x, 0.1f, otterPosition.z - 45.f);
+
+            Vector3 forward(1, 0, 0);
+            forward.applyQuaternion(rig.orientation());
+            Vector3 target(rig.position());
+            target.addScaledVector(forward, 14.f);
+            const float chase = std::atan2(forward.x, forward.z) + 205.f * PI / 180.f;
+            camera.position.set(rig.position().x + 19.f * std::sin(chase), 7.5f,
+                                rig.position().z + 19.f * std::cos(chase));
+            camera.lookAt(Vector3(target.x, 0.5f, target.z));
+            terrain->update(camera.position, {rig.position()});
+
+            renderer.render(*scene, camera);
+            radar->setSimTime(simTime);
+            radar->update(renderer);
+            ppi.style.showLabels = labels;
+            ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
+                     rangesNm[rangeIndex] * 1852.f);
+            updateUsvPanel(0, ppi.rgba().data(), ppi.size(), ppi.size());
+
+            if (sonar->pingFired() && sonar->pingReady(renderer)) sonar->pingCollectAsync(renderer);
+            if (sonar->frameReady()) {
+                haveSonarFrame = sonar->takeFrame(sonarFrame);
+                if (haveSonarFrame) {
+                    fan.showLabels = labels;
+                    fan.draw(sonarFrame, sonar->model.horizontalFov);
+                    updateUsvPanel(1, fan.rgba().data(), fan.width(), fan.height());
+                }
+            }
+            if (!sonar->pingFired() && !sonar->folding() && simTime - lastPing >= 0.1f) {
+                sonar->model.surfaceMultipath = multipath;
+                sonar->setSimTime(simTime);
+                sonar->pingBegin(renderer);
+                lastPing = simTime;
+            }
+
+            const double frameMs = emscripten_get_now() - frameStarted;
+            frameStarted = emscripten_get_now();
+            controllerSum += frameMs;
+            ++controllerFrames;
+            if (requestedScale <= 0 && controllerFrames >= 30) {
+                const float average = static_cast<float>(controllerSum / controllerFrames);
+                if (average > 35.f) renderer.setRenderScale(renderer.renderScale() - 0.05f);
+                else if (average < 29.f) renderer.setRenderScale(renderer.renderScale() + 0.03f);
+                controllerSum = 0;
+                controllerFrames = 0;
+            }
+            const auto status = rig.readout();
+            updateUsvStatus(status.surgeSpeed, std::fmod(status.headingDeg + 360.f, 360.f), autopilot,
+                            frameMs > 0 ? 1000.0 / frameMs : 0, renderer.renderScale(),
+                            static_cast<int>(radar->scansCollected()), static_cast<int>(sonar->pingCount()),
+                            renderer.statusMessage().c_str());
+
+            if (shotTime > 0 && simTime >= shotTime) {
+                renderer.writeFramebuffer("/usv.png");
+                finishUsvShot("/usv.png", simTime, rig.position().x, rig.position().y, rig.position().z,
+                              status.headingDeg, static_cast<int>(radar->scansCollected()),
+                              static_cast<int>(sonar->pingCount()));
+                shotDone = true;
+                emscripten_cancel_main_loop();
+            }
+        });
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        showUsvError(error.what());
+        return 1;
+    }
+}
