@@ -842,6 +842,25 @@ These can be installed on Ubuntu systems via sudo apt install libxinerama-dev li
     endif ()
 endif ()
 
+if (THREEPP_WITH_VULKAN OR THREEPP_WITH_WEBGPU)
+    # Maritime simulation objects and active sensor models are backend-neutral.
+    # Vulkan supplies hardware ray queries; WebGPU supplies the software BVH.
+    list(APPEND publicHeaders
+            "threepp/helpers/ImagingSonar.hpp"
+            "threepp/helpers/MarineRadar.hpp"
+            "threepp/objects/DisplacedMesh.hpp"
+            "threepp/objects/Ocean.hpp"
+            "threepp/extras/marine/VesselWash.hpp"
+    )
+    list(APPEND sources
+            "threepp/helpers/ImagingSonar.cpp"
+            "threepp/helpers/MarineRadar.cpp"
+            "threepp/objects/DisplacedMesh.cpp"
+            "threepp/objects/Ocean.cpp"
+            "threepp/extras/marine/VesselWash.cpp"
+    )
+endif ()
+
 if (THREEPP_WITH_VULKAN)
     list(APPEND publicHeaders
             "threepp/renderers/VulkanRenderer.hpp"
@@ -851,17 +870,9 @@ if (THREEPP_WITH_VULKAN)
             "threepp/renderers/vulkan/ValidationReport.hpp"
             "threepp/helpers/PathTracedLidarSensor.hpp"
             "threepp/helpers/SonarSensor.hpp"
-            "threepp/helpers/ImagingSonar.hpp"
-            "threepp/helpers/MarineRadar.hpp"
             # Depth fusion of a splat scan into a triangle surface: it reads the
             # Vulkan depth AOV, so it lives with the renderer that exports it.
             "threepp/splats/SplatSurface.hpp"
-            # FFT-displaced ocean: the renderer is the only consumer (recognised
-            # via dynamic_cast), so the object types live with it under Vulkan.
-            "threepp/objects/DisplacedMesh.hpp"
-            "threepp/objects/Ocean.hpp"
-            # What a vessel leaves on the ocean's wake field.
-            "threepp/extras/marine/VesselWash.hpp"
     )
     list(APPEND privateHeaders
             "threepp/renderers/vulkan/VulkanContext.hpp"
@@ -931,12 +942,7 @@ if (THREEPP_WITH_VULKAN)
             "threepp/renderers/VulkanRenderer.cpp"
             "threepp/helpers/PathTracedLidarSensor.cpp"
             "threepp/helpers/SonarSensor.cpp"
-            "threepp/helpers/ImagingSonar.cpp"
-            "threepp/helpers/MarineRadar.cpp"
             "threepp/splats/SplatSurface.cpp"
-            "threepp/objects/DisplacedMesh.cpp"
-            "threepp/objects/Ocean.cpp"
-            "threepp/extras/marine/VesselWash.cpp"
             "threepp/renderers/vulkan/VmaImpl.cpp"
             "threepp/renderers/vulkan/VulkanContext.cpp"
             "threepp/renderers/vulkan/VulkanResources.cpp"
