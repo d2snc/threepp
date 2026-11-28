@@ -29,6 +29,8 @@ namespace threepp::webgpu {
             std::array<float, 4> shape{};         // base y, normal step, active, reserved
             std::array<std::uint32_t, 4> wake{};  // resolution, layers, live mask, vec2 offset
             std::array<std::array<float, 4>, 8> wakePatches{};// origin x/z, size, texel
+            std::array<float, 4> climate{};// origin x/z, size x/z (0 = inactive)
+            wgpu::TextureView climateView;
         };
 
         void create(Context& context);
@@ -48,6 +50,7 @@ namespace threepp::webgpu {
         [[nodiscard]] std::uint64_t wakeSteps() const;
         [[nodiscard]] std::size_t readbacksCompleted() const { return readbacksCompleted_; }
         [[nodiscard]] bool sensorData(unsigned objectId, SensorData& target) const;
+        [[nodiscard]] const wgpu::TextureView& defaultClimate() const { return defaultClimate_; }
 
     private:
         struct State;
@@ -64,6 +67,7 @@ namespace threepp::webgpu {
         std::vector<std::shared_ptr<State>> jobs_;
         std::uint64_t frame_ = 0;
         std::size_t readbacksCompleted_ = 0;
+        wgpu::TextureView defaultClimate_;
 
         wgpu::ShaderModule spectrumModule_;
         wgpu::ShaderModule packModule_;
@@ -92,6 +96,7 @@ namespace threepp::webgpu {
         void createPipelines();
         FftPipelines& fft(std::uint32_t size);
         std::shared_ptr<State> makeState(DisplacedMesh& mesh);
+        bool updateClimate(State& state);
         void rebuildGroups(State& state, GeometryBuffers& geometry);
         void scheduleReadback(wgpu::CommandEncoder& encoder, State& state);
     };

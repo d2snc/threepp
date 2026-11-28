@@ -119,8 +119,9 @@ namespace threepp::webgpu {
             std::array<std::int32_t, 4> ids{-1, 0, 0, 0};
             std::array<std::uint32_t, 4> wake{};
             std::array<std::array<float, 4>, 8> wakePatches{};
+            std::array<float, 4> climate{};
         };
-        static_assert(sizeof(GpuOcean) == 240);
+        static_assert(sizeof(GpuOcean) == 256);
 
         // One storage buffer of 48-byte records (BvhNode or BvhTriangle).
         struct Arena {

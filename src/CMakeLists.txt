@@ -1071,7 +1071,7 @@ if (THREEPP_WITH_WEBGPU)
     # The WGSL of the WebGPU backend, embedded the same way: one custom command
     # per file, so editing a .wgsl re-embeds it on the next build.
     set(webgpuShaderNames
-            brdf_lut common env_prefilter env_sh frame mesh mipmap ocean_displace ocean_ifft ocean_pack ocean_spectrum
+            brdf_lut common env_prefilter env_sh frame mesh mipmap ocean_climate ocean_displace ocean_ifft ocean_pack ocean_spectrum
             ocean_sensor_wake ocean_wake present
             rain_medium rain_streaks sensor_bvh sky sprite taa_resolve)
     foreach (shaderName ${webgpuShaderNames})

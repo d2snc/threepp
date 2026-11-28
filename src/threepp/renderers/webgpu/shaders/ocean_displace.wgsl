@@ -16,6 +16,7 @@ struct Params {
     wakeCounts: vec4u, // resolution, layers, live mask, reserved
     wakeLook: vec4f, // albedo, lace, reserved
     wakePatches: array<vec4f, 8>, // origin x/z, size, texel
+    climate: vec4f,
 };
 
 struct WakeCell {
@@ -29,6 +30,7 @@ struct WakeCell {
 @group(0) @binding(3) var<storage, read_write> positions: array<f32>;
 @group(0) @binding(4) var<storage, read_write> normals: array<f32>;
 @group(0) @binding(5) var<storage, read_write> colors: array<f32>;
+@group(0) @binding(6) var climateMap: texture_2d<f32>;
 
 fn wrapIndex(value: i32, n: u32) -> u32 {
     let m = value % i32(n);
@@ -85,12 +87,13 @@ fn cascadeDomain(index: u32, p: vec2f) -> vec2f {
 
 fn sampleSurface(p: vec2f) -> vec3f {
     var result = vec3f(0.0);
+    let gain = climateAt(climateMap, params.climate, p);
     if ((params.moreCounts.y & 1u) != 0u) {
         let q = cascadeDomain(0u, p) / params.waves.x;
         let field = bicubic(params.fieldOffsets.x, params.counts.z, q);
         let h = field.x / params.waves.x;
         let d = field.zw / params.waves.x;
-        result += vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
+        result += gain.x * vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
     }
     if ((params.moreCounts.y & 2u) != 0u) {
         let q = cascadeDomain(1u, p) / params.waves.y;
@@ -99,26 +102,27 @@ fn sampleSurface(p: vec2f) -> vec3f {
         let domainD = field.zw / params.waves.y;
         let d = vec2f(0.894427191 * domainD.x + 0.447213595 * domainD.y,
                     -0.447213595 * domainD.x + 0.894427191 * domainD.y);
-        result += vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
+        result += gain.y * vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
     }
     if ((params.moreCounts.y & 4u) != 0u) {
         let q = cascadeDomain(2u, p) / params.waves.z;
         let field = bilinear(params.fieldOffsets.z, params.moreCounts.x, q);
         let h = field.x / params.waves.z;
         let d = field.zw / params.waves.z;
-        result += vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
+        result += gain.z * vec3f(d.x * params.shape.x, h * params.waves.w, d.y * params.shape.x);
     }
     return result;
 }
 
 fn sampleSmoothHeight(p: vec2f) -> f32 {
     var height = 0.0;
+    let gain = climateAt(climateMap, params.climate, p);
     if ((params.moreCounts.y & 1u) != 0u) {
-        height += bicubic(params.fieldOffsets.x, params.counts.z, p / params.waves.x).x / params.waves.x;
+        height += gain.x * bicubic(params.fieldOffsets.x, params.counts.z, p / params.waves.x).x / params.waves.x;
     }
     if ((params.moreCounts.y & 2u) != 0u) {
         let q = cascadeDomain(1u, p) / params.waves.y;
-        height += bicubic(params.fieldOffsets.y, params.counts.w, q).x / params.waves.y;
+        height += gain.y * bicubic(params.fieldOffsets.y, params.counts.w, q).x / params.waves.y;
     }
     return height * params.waves.w + sampleWake(p).x;
 }

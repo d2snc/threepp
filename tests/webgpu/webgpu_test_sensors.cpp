@@ -189,12 +189,29 @@ int main() {
             stage = 4;
             return;
         }
+        if (stage == 5) {
+            renderer.scanLidar({beam(0, -1, 0)}, hits, params);
+            report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 &&
+                                 std::abs(hits[0].distance - 1.875f) < 1e-4f,
+                         "the sensor sees the wave attenuated by a live climate-map update");
+            report.note("status: " + renderer.statusMessage());
+            report.publish();
+            done = true;
+            return;
+        }
         renderer.scanLidar({beam(0, -1, 0)}, hits, params);
         report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 && std::abs(hits[0].distance - 1.5f) < 1e-4f,
                      "the FFT sea remains traceable with an empty TLAS: " +
                              (hits.empty() ? std::string("no return") : describe(hits[0])));
-        report.note("status: " + renderer.statusMessage());
-        report.publish();
-        done = true;
+        LidarParams clipsMeanPlane = params;
+        clipsMeanPlane.maxRange = 1.75f;
+        renderer.scanLidar({beam(0, -1, 0)}, hits, clipsMeanPlane);
+        report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 && std::abs(hits[0].distance - 1.5f) < 1e-4f,
+                     "a crest remains in range with the mean plane beyond maxRange");
+        renderer.scanLidar({{Vector3(0, -1.8f, 0), Vector3(0, 1, 0)}}, hits, params);
+        report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 && std::abs(hits[0].distance - 0.3f) < 1e-4f,
+                     "an upward ray finds the displaced surface with the mean plane below its origin");
+        ocean->setWaveClimate(std::vector<float>(16, 0.25f), 2, 2, -4.f, -4.f, 8.f, 8.f);
+        stage = 5;
     });
 }

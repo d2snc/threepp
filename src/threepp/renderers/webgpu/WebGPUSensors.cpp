@@ -424,6 +424,7 @@ namespace threepp::webgpu {
         // A sea-only scene binds empty geometry and has zero TLAS nodes.
         GpuOcean oceanInfo;
         wgpu::Buffer oceanHeights = oceanDummyBuffer_;
+        wgpu::TextureView oceanClimate = oceans_->defaultClimate();
         Oceans::SensorData oceanData;
         if (ocean_ && oceans_ && oceans_->sensorData(ocean_->id, oceanData)) {
             oceanInfo.counts = oceanData.counts;
@@ -433,13 +434,15 @@ namespace threepp::webgpu {
             oceanInfo.shape = oceanData.shape;
             oceanInfo.wake = oceanData.wake;
             oceanInfo.wakePatches = oceanData.wakePatches;
+            oceanInfo.climate = oceanData.climate;
+            oceanClimate = oceanData.climateView;
             const auto id = instanceIds_.find(ocean_->id);
             oceanInfo.ids[0] = static_cast<std::int32_t>(id == instanceIds_.end() ? 0u : id->second);
             oceanHeights = oceanData.heights;
         }
         context_->queue.WriteBuffer(oceanInfoBuffer_, 0, &oceanInfo, sizeof(oceanInfo));
 
-        std::array<wgpu::BindGroupEntry, 10> entries{};
+        std::array<wgpu::BindGroupEntry, 11> entries{};
         const bool hasInstances = tlasNodeCount_ > 0;
         const std::array<wgpu::Buffer, 10> buffers{
                 hasInstances ? tlasNodeBuffer_ : emptySceneBuffer_,
@@ -459,11 +462,13 @@ namespace threepp::webgpu {
                 sizeof(info),
                 sizeof(oceanInfo),
                 oceanHeights.GetSize()};
-        for (std::uint32_t i = 0; i < entries.size(); ++i) {
+        for (std::uint32_t i = 0; i < buffers.size(); ++i) {
             entries[i].binding = i;
             entries[i].buffer = buffers[i];
             entries[i].size = sizes[i];
         }
+        entries[10].binding = 10;
+        entries[10].textureView = oceanClimate;
         wgpu::BindGroupDescriptor group{};
         group.label = "threepp sensor scan bind group";
         group.layout = pipelines_->sensor().GetBindGroupLayout(0);

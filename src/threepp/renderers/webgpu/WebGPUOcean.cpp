@@ -5,6 +5,7 @@
 #include "threepp/math/Rng.hpp"
 #include "threepp/core/BufferAttribute.hpp"
 #include "threepp/objects/DisplacedMesh.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_climate.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/ocean_displace.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/ocean_ifft.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/ocean_pack.wgsl.hpp"
@@ -46,8 +47,9 @@ namespace threepp::webgpu {
             std::array<std::uint32_t, 4> wakeCounts{};
             std::array<float, 4> wakeLook{};
             std::array<std::array<float, 4>, DisplacedMesh::kMaxWakePatches> wakePatches{};
+            std::array<float, 4> climate{};
         };
-        static_assert(sizeof(DisplaceUniforms) == 304);
+        static_assert(sizeof(DisplaceUniforms) == 320);
 
         struct alignas(16) PackUniforms {
             std::array<std::uint32_t, 4> values{};// count, destination, reserved
@@ -143,6 +145,23 @@ namespace threepp::webgpu {
             auto result = context.device.CreateComputePipeline(&descriptor);
             context.popScope(label);
             return result;
+        }
+
+        wgpu::TextureView uploadClimate(Context& context, std::uint32_t width, std::uint32_t height,
+                                        const float* data) {
+            wgpu::TextureDescriptor descriptor{};
+            descriptor.label = "threepp ocean wave climate";
+            descriptor.size = {width, height, 1u};
+            descriptor.format = wgpu::TextureFormat::RGBA32Float;
+            descriptor.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+            auto texture = context.device.CreateTexture(&descriptor);
+            wgpu::TexelCopyTextureInfo target{};
+            target.texture = texture;
+            wgpu::TexelCopyBufferLayout layout{};
+            layout.bytesPerRow = width * 16u;
+            layout.rowsPerImage = height;
+            context.queue.WriteTexture(&target, data, std::uint64_t(width) * height * 16u, &layout, &descriptor.size);
+            return texture.CreateView();
         }
 
         std::string replaceAll(std::string value, const std::string& from, const std::string& to) {
@@ -253,6 +272,7 @@ namespace threepp::webgpu {
         std::array<std::uint64_t, 6> readbackOffsets{};
         std::uint64_t readbackBytes = 0;
         SensorData sensor;
+        std::uint64_t climateVersion = ~0ull;
         std::uint64_t lastUsed = 0;
         std::size_t nextReadback = 0;
     };
@@ -261,6 +281,8 @@ namespace threepp::webgpu {
         reset();
         context_ = &context;
         alive_ = std::make_shared<int>(0);
+        const float neutral[4]{1.f, 1.f, 1.f, 0.f};
+        defaultClimate_ = uploadClimate(context, 1, 1, neutral);
         createPipelines();
     }
 
@@ -269,6 +291,7 @@ namespace threepp::webgpu {
         states_.clear();
         fftPipelines_.clear();
         jobs_.clear();
+        defaultClimate_ = nullptr;
         spectrumModule_ = nullptr;
         packModule_ = nullptr;
         wakeModule_ = nullptr;
@@ -320,13 +343,18 @@ namespace threepp::webgpu {
                                    {binding(0, wgpu::BufferBindingType::Uniform, sizeof(SensorWakeUniforms)),
                                     binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
                                     binding(2, wgpu::BufferBindingType::Storage)});
+        wgpu::BindGroupLayoutEntry climateBinding{};
+        climateBinding.binding = 6;
+        climateBinding.visibility = wgpu::ShaderStage::Compute;
+        climateBinding.texture.sampleType = wgpu::TextureSampleType::UnfilterableFloat;
+        climateBinding.texture.viewDimension = wgpu::TextureViewDimension::e2D;
         displaceLayout_ = layout(*context_, "threepp ocean displacement layout",
                                  {binding(0, wgpu::BufferBindingType::Uniform, sizeof(DisplaceUniforms)),
                                   binding(1, wgpu::BufferBindingType::ReadOnlyStorage),
                                   binding(2, wgpu::BufferBindingType::ReadOnlyStorage),
                                   binding(3, wgpu::BufferBindingType::Storage),
                                   binding(4, wgpu::BufferBindingType::Storage),
-                                  binding(5, wgpu::BufferBindingType::Storage)});
+                                  binding(5, wgpu::BufferBindingType::Storage), climateBinding});
         spectrumPipelineLayout_ = pipelineLayout(*context_, "threepp ocean spectrum pipeline layout", spectrumLayout_);
         fftPipelineLayout_ = pipelineLayout(*context_, "threepp ocean IFFT pipeline layout", fftLayout_);
         packPipelineLayout_ = pipelineLayout(*context_, "threepp ocean packing pipeline layout", packLayout_);
@@ -340,7 +368,9 @@ namespace threepp::webgpu {
         wakeModule_ = context_->createShader("ocean_wake.wgsl", {{wgsl::ocean_wakeFile, wgsl::ocean_wake}});
         sensorWakeModule_ = context_->createShader("ocean_sensor_wake.wgsl",
                                                    {{wgsl::ocean_sensor_wakeFile, wgsl::ocean_sensor_wake}});
-        displaceModule_ = context_->createShader("ocean_displace.wgsl", {{wgsl::ocean_displaceFile, wgsl::ocean_displace}});
+        displaceModule_ = context_->createShader("ocean_displace.wgsl",
+                                                  {{wgsl::ocean_climateFile, wgsl::ocean_climate},
+                                                   {wgsl::ocean_displaceFile, wgsl::ocean_displace}});
         buildSpectrumPipeline_ = compute(*context_, "threepp ocean h0 pipeline", spectrumModule_, "buildH0",
                                          spectrumPipelineLayout_);
         evolvePipeline_ = compute(*context_, "threepp ocean evolve pipeline", spectrumModule_, "evolve",
@@ -583,25 +613,41 @@ namespace threepp::webgpu {
         if (!state) state = makeState(mesh);
         state->lastUsed = frame_;
         if (std::find(jobs_.begin(), jobs_.end(), state) == jobs_.end()) jobs_.push_back(state);
-        if (state->positionBuffer != geometry.buffers[0].Get() ||
+        const bool climateChanged = updateClimate(*state);
+        if (climateChanged || state->positionBuffer != geometry.buffers[0].Get() ||
             state->normalBuffer != geometry.buffers[1].Get() ||
             state->colorBuffer != geometry.buffers[4].Get()) {
             rebuildGroups(*state, geometry);
         }
     }
 
+    bool Oceans::updateClimate(State& state) {
+        const auto& climate = state.mesh->waveClimate();
+        if (state.climateVersion == climate.version) return false;
+        state.climateVersion = climate.version;
+        state.sensor.climateView = defaultClimate_;
+        state.sensor.climate = {};
+        if (climate.width && climate.height) {
+            state.sensor.climateView = uploadClimate(*context_, climate.width, climate.height, climate.data.data());
+            state.sensor.climate = {climate.originX, climate.originZ, climate.sizeX, climate.sizeZ};
+        }
+        return true;
+    }
+
     void Oceans::rebuildGroups(State& state, GeometryBuffers& geometry) {
         if (!geometry.buffers[0] || !geometry.buffers[1] || !geometry.buffers[4]) return;
         for (std::uint32_t parity = 0; parity < 2; ++parity) {
-            std::array<wgpu::BindGroupEntry, 6> entries{};
+            std::array<wgpu::BindGroupEntry, 7> entries{};
             const std::array<wgpu::Buffer, 6> buffers{state.displaceUniforms, state.surface,
                                                        state.wake.fields[parity], geometry.buffers[0],
                                                        geometry.buffers[1], geometry.buffers[4]};
-            for (std::uint32_t b = 0; b < entries.size(); ++b) {
+            for (std::uint32_t b = 0; b < buffers.size(); ++b) {
                 entries[b].binding = b;
                 entries[b].buffer = buffers[b];
                 entries[b].size = buffers[b].GetSize();
             }
+            entries[6].binding = 6;
+            entries[6].textureView = state.sensor.climateView;
             wgpu::BindGroupDescriptor descriptor{};
             descriptor.label = "threepp ocean displacement group";
             descriptor.layout = displaceLayout_;
@@ -820,6 +866,7 @@ namespace threepp::webgpu {
             for (std::uint32_t i = 0; i < wake.layers; ++i) {
                 displacement.wakePatches[i] = wakeUniforms.patches[i].current;
             }
+            displacement.climate = state->sensor.climate;
             state->sensor.counts = {state->cascades[0].size, state->cascades[1].size,
                                     state->cascades[2].size, state->mask};
             state->sensor.tiles = {mesh.params.tileSize0, mesh.params.tileSize1, mesh.params.tileSize2,

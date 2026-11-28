@@ -43,6 +43,7 @@ struct OceanInfo {
     ids: vec4i,    // stable instance id in x
     wake: vec4u,   // resolution, layers, live mask, vec2 offset
     wakePatches: array<vec4f, 8>, // origin x/z, size, texel
+    climate: vec4f,
 };
 
 @group(0) @binding(0) var<storage, read> tlasNodes: array<Node>;
@@ -55,6 +56,7 @@ struct OceanInfo {
 @group(0) @binding(7) var<uniform> scan: ScanInfo;
 @group(0) @binding(8) var<uniform> ocean: OceanInfo;
 @group(0) @binding(9) var<storage, read> oceanHeights: array<vec2f>;
+@group(0) @binding(10) var oceanClimateMap: texture_2d<f32>;
 
 fn wrapOceanIndex(value: i32, n: u32) -> u32 {
     let m = value % i32(n);
@@ -103,16 +105,17 @@ fn oceanBicubic(offset: u32, n: u32, uv: vec2f) -> f32 {
 fn oceanHeightAt(p: vec2f) -> f32 {
     var height = 0.0;
     var wakeHeight = 0.0;
+    let gain = climateAt(oceanClimateMap, ocean.climate, p);
     if ((ocean.counts.w & 1u) != 0u) {
-        height += oceanBicubic(ocean.offsets.x, ocean.counts.x, p / ocean.tiles.x) / ocean.tiles.x;
+        height += gain.x * oceanBicubic(ocean.offsets.x, ocean.counts.x, p / ocean.tiles.x) / ocean.tiles.x;
     }
     if ((ocean.counts.w & 2u) != 0u) {
         let q = vec2f(0.894427191 * p.x - 0.447213595 * p.y,
                       0.447213595 * p.x + 0.894427191 * p.y) / ocean.tiles.y;
-        height += oceanBicubic(ocean.offsets.y, ocean.counts.y, q) / ocean.tiles.y;
+        height += gain.y * oceanBicubic(ocean.offsets.y, ocean.counts.y, q) / ocean.tiles.y;
     }
     if ((ocean.counts.w & 4u) != 0u) {
-        height += oceanBilinear(ocean.offsets.z, ocean.counts.z, p / ocean.tiles.z) / ocean.tiles.z;
+        height += gain.z * oceanBilinear(ocean.offsets.z, ocean.counts.z, p / ocean.tiles.z) / ocean.tiles.z;
     }
     if (ocean.wake.x > 0u) {
         let n = ocean.wake.x;
@@ -141,21 +144,35 @@ fn insideOcean(p: vec2f) -> bool {
     return delta.x <= ocean.extent.x && delta.y <= ocean.extent.y;
 }
 
-// The mean plane supplies an excellent first estimate; Newton refinement
-// then follows the exact three FFT fields. This is bounded work per ray and
-// avoids constructing/refitting a multi-million-triangle water BLAS.
+// The mean plane seeds Newton refinement against the sampled FFT and wake.
+// Clip the search against the ocean footprint and the ray range first: a
+// crest can be in range even when the putative hit on the mean plane isn't.
 fn oceanHit(ray: Ray, maximum: f32) -> vec4f {
     if (ocean.shape.z < 0.5 || ocean.counts.w == 0u || abs(ray.direction.y) < 1e-5) {
         return vec4f(-1.0);
     }
-    var t = (ocean.shape.x - ray.origin.y) / ray.direction.y;
-    if (t < ray.minDistance || t > maximum) { return vec4f(-1.0); }
+    var lo = ray.minDistance;
+    var hi = maximum;
+    let local = ray.origin.xz - ocean.extent.zw;
+    let direction = ray.direction.xz;
+    for (var axis = 0u; axis < 2u; axis++) {
+        let halfExtent = ocean.extent[axis];
+        if (abs(direction[axis]) < 1e-20) {
+            if (abs(local[axis]) > halfExtent) { return vec4f(-1.0); }
+        } else {
+            let a = (-halfExtent - local[axis]) / direction[axis];
+            let b = ( halfExtent - local[axis]) / direction[axis];
+            lo = max(lo, min(a, b));
+            hi = min(hi, max(a, b));
+            if (lo > hi) { return vec4f(-1.0); }
+        }
+    }
+    var t = clamp((ocean.shape.x - ray.origin.y) / ray.direction.y, lo, hi);
     let epsilon = max(ocean.shape.y, 0.05);
     var gradient = vec2f(0.0);
     var residual = 1e30;
     for (var iteration = 0u; iteration < 8u; iteration++) {
         let point = ray.origin + t * ray.direction;
-        if (!insideOcean(point.xz)) { return vec4f(-1.0); }
         let centre = oceanHeightAt(point.xz);
         gradient.x = (oceanHeightAt(point.xz + vec2f(epsilon, 0.0)) -
                       oceanHeightAt(point.xz - vec2f(epsilon, 0.0))) / (2.0 * epsilon);
@@ -165,8 +182,9 @@ fn oceanHit(ray: Ray, maximum: f32) -> vec4f {
         if (abs(residual) < 1e-4) { break; }
         let derivative = ray.direction.y - dot(gradient, ray.direction.xz);
         if (abs(derivative) < 1e-5) { return vec4f(-1.0); }
-        t -= clamp(residual / derivative, -10.0, 10.0);
-        if (t < ray.minDistance || t > maximum) { return vec4f(-1.0); }
+        let next = clamp(t - clamp(residual / derivative, -10.0, 10.0), lo, hi);
+        if (next == t) { return vec4f(-1.0); }
+        t = next;
     }
     let point = ray.origin + t * ray.direction;
     residual = point.y - oceanHeightAt(point.xz);

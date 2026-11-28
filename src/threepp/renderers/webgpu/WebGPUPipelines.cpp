@@ -13,6 +13,7 @@
 #include "threepp/renderers/webgpu/shaders/rain_medium.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/rain_streaks.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/sensor_bvh.wgsl.hpp"
+#include "threepp/renderers/webgpu/shaders/ocean_climate.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/sky.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/sprite.wgsl.hpp"
 #include "threepp/renderers/webgpu/shaders/taa_resolve.wgsl.hpp"
@@ -299,7 +300,8 @@ namespace threepp::webgpu {
                                                 {common, part(wgsl::env_prefilterFile, wgsl::env_prefilter)});
         brdfModule_ = context.createShader("brdf_lut.wgsl", {common, part(wgsl::brdf_lutFile, wgsl::brdf_lut)});
         shModule_ = context.createShader("env_sh.wgsl", {common, part(wgsl::env_shFile, wgsl::env_sh)});
-        sensorModule_ = context.createShader("sensor_bvh.wgsl", {part(wgsl::sensor_bvhFile, wgsl::sensor_bvh)});
+        sensorModule_ = context.createShader("sensor_bvh.wgsl", {part(wgsl::ocean_climateFile, wgsl::ocean_climate),
+                                                               part(wgsl::sensor_bvhFile, wgsl::sensor_bvh)});
     }
 
     void Pipelines::reset() {
