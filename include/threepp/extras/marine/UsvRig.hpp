@@ -3,6 +3,7 @@
 #ifndef THREEPP_EXTRAS_MARINE_USVRIG_HPP
 #define THREEPP_EXTRAS_MARINE_USVRIG_HPP
 
+#include "threepp/extras/marine/VesselWash.hpp"
 #include "threepp/math/Quaternion.hpp"
 #include "threepp/math/Vector3.hpp"
 
@@ -47,6 +48,9 @@ namespace threepp {
             void seat(float worldX, float worldZ, float headingRadians);
             void advance(float seconds, unsigned substeps = 1);
             void place(Object3D& object) const;
+            // Fit the water plane through the last hydrostatic strip samples.
+            void updateFootprint(DisplacedMesh& ocean) const;
+            [[nodiscard]] std::vector<VesselWash::Propulsor> propulsors() const;
 
             void setTarget(float worldX, float worldZ, float headingRadians,
                            float velocityX = 0, float velocityZ = 0,

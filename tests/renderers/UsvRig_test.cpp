@@ -1,4 +1,5 @@
 #include "threepp/extras/marine/UsvRig.hpp"
+#include "threepp/objects/DisplacedMesh.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -31,4 +32,33 @@ TEST_CASE("UsvRig follows the Python Mariner trajectory for sixty seconds", "[ma
     CHECK(readout.trimDeg == Catch::Approx(3.5839f).margin(0.2f));
     CHECK(readout.rollDeg == Catch::Approx(1.2091f).margin(0.2f));
     CHECK(readout.surgeSpeed == Catch::Approx(10.00391f).margin(0.05f));
+}
+
+TEST_CASE("UsvRig fits the sampled water plane and reports the steered waterjet", "[marine]") {
+    const auto assets = std::filesystem::path(PROJECT_FOLDER) / "python/examples/usv";
+    const auto sea = [](float x, float z, unsigned) { return 0.4f + 0.05f * x - 0.02f * z; };
+    UsvRig rig("mariner", assets, sea);
+    rig.seat(5.f, -8.f, 0.6f);
+    const auto ocean = DisplacedMesh::create(nullptr, nullptr);
+    rig.updateFootprint(*ocean);
+    const auto& footprint = ocean->hullExclusion;
+    const Vector3 forward = Vector3(1, 0, 0).applyQuaternion(rig.orientation());
+    CHECK(footprint.halfLength == Catch::Approx(2.95f));
+    CHECK(footprint.halfBeam == Catch::Approx(0.85f));
+    CHECK(footprint.centerY == Catch::Approx(sea(footprint.centerX, footprint.centerZ, 0)).margin(1e-6f));
+    CHECK(footprint.pitch == Catch::Approx(std::atan(0.05f * forward.x - 0.02f * forward.z)).margin(1e-6f));
+    CHECK(footprint.roll == Catch::Approx(std::atan(0.05f * footprint.cosYaw + 0.02f * footprint.sinYaw)).margin(1e-6f));
+
+    rig.setDriveEnabled(true);
+    rig.setThrottle(0.3f);
+    rig.setSteering(0.1f);
+    rig.advance(0.1f, 24);
+    const auto propulsors = rig.propulsors();
+    REQUIRE(propulsors.size() == 1);
+    CHECK(propulsors[0].jet);
+    CHECK(propulsors[0].radius == Catch::Approx(0.075f));
+    CHECK(propulsors[0].position.distanceTo(rig.toWorld({-2.8f, 0.16f, 0})) < 1e-6f);
+    const Vector3 direction = Vector3(std::cos(rig.steering()), 0, -std::sin(rig.steering()))
+                                      .applyQuaternion(rig.orientation());
+    CHECK(Vector3(propulsors[0].force).normalize().dot(direction) == Catch::Approx(1.f));
 }

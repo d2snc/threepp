@@ -1,6 +1,7 @@
 #include "threepp/extras/marine/UsvRig.hpp"
 
 #include "threepp/core/Object3D.hpp"
+#include "threepp/objects/DisplacedMesh.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -114,9 +115,14 @@ namespace threepp::marine {
             zCentreHalf = bonjean.at("zc_half").get<std::vector<std::vector<float>>>();
             yCentreHalf = bonjean.at("yc_half").get<std::vector<std::vector<float>>>();
             water.assign(stationX.size() * 2u, 0.f);
+            waterLocations.resize(water.size());
             immersedArea.assign(stationX.size() * 2u, 0.f);
             if (strip.contains("probe_z")) probeZ = strip.at("probe_z").get<float>();
             else probeZ = 0.314f * design.at("bwl").get<float>();
+            const auto footprint = strip.value("footprint", json::object());
+            footprintHalfLength = footprint.value("half_length", 0.5f * design.at("lwl").get<float>());
+            footprintHalfBeam = footprint.value("half_beam", 0.42f * design.at("bwl").get<float>());
+            footprintCenter = footprint.value("x_centre", design.at("lcf").get<float>());
 
             const float restoring = rho * gravity;
             const float kHeave = restoring * design.at("waterplane_area").get<float>();
@@ -134,10 +140,12 @@ namespace threepp::marine {
             bollardThrust = jet.at("bollard_thrust_n").get<float>();
             topSpeedValue = propulsion.at("top_speed_mps").get<float>();
             jetAt = jsonVector(jet.at("thrust_point"));
+            nozzleRadius = jet.at("tailpipe").at("radius").at(0).get<float>();
             steeringMaxValue = radians(jet.at("steering").at("limit_deg").get<float>());
             bucketMax = radians(jet.at("reverse_bucket").at("limit_deg").at(1).get<float>());
             bowThrusterAt = jsonVector(propulsion.at("bow_thruster").at("position"));
             bowThrusterForce = propulsion.at("bow_thruster").at("thrust_n").get<float>();
+            bowThrusterRadius = propulsion.at("bow_thruster").at("tunnel_radius").get<float>();
             const float trimPlane = radians(3.5f);
             resistanceQuad = (thrustMax(topSpeedValue) - massValue * gravity * std::sin(trimPlane) -
                               80.f * topSpeedValue) /
@@ -152,8 +160,10 @@ namespace threepp::marine {
         std::vector<float> stationX;
         std::vector<std::vector<float>> areaHalf, zCentreHalf, yCentreHalf;
         std::vector<float> water;
+        std::vector<Vector3> waterLocations;
         std::vector<float> immersedArea;
         float stationDx = 0, height0 = 0, heightStep = 0, probeZ = 0;
+        float footprintHalfLength = 0, footprintHalfBeam = 0, footprintCenter = 0;
         std::size_t heightCount = 0;
         float cHeave = 0, cRoll = 0, cPitch = 0, liftRollArm = 0;
         Vector3 positionValue, velocityValue, angularVelocityValue;
@@ -166,7 +176,7 @@ namespace threepp::marine {
         float bucketValue = 0, bucketCommand = 0, bowThruster = 0;
         float bollardThrust = 0, topSpeedValue = 0, steeringMaxValue = 0, bucketMax = 0;
         Vector3 jetAt, bowThrusterAt;
-        float bowThrusterForce = 0, resistanceQuad = 0;
+        float bowThrusterForce = 0, resistanceQuad = 0, nozzleRadius = 0, bowThrusterRadius = 0;
         float buoyancyValue = 0, surge = 0;
 
         [[nodiscard]] Vector3 forward() const { return mul(orientationValue, {1, 0, 0}); }
@@ -197,7 +207,9 @@ namespace threepp::marine {
                     point.addScaledVector(f, stationX[i] - centreOfMassValue.x);
                     point.addScaledVector(u, -centreOfMassValue.y);
                     point.addScaledVector(s, side * probeZ - centreOfMassValue.z);
-                    water[sideIndex * count + i] = sample(point.x, point.z, kBuoyMask);
+                    const auto index = sideIndex * count + i;
+                    waterLocations[index] = point;
+                    water[index] = sample(point.x, point.z, kBuoyMask);
                 }
             }
         }
@@ -387,6 +399,68 @@ namespace threepp::marine {
                                                                       pimpl_->centreOfMassValue));
         object.position.copy(origin);
         object.quaternion.copy(pimpl_->orientationValue);
+    }
+
+    void UsvRig::updateFootprint(DisplacedMesh& ocean) const {
+        const auto& rig = *pimpl_;
+        const auto center = rig.toWorld({rig.footprintCenter, 0, 0});
+        const auto forward = rig.forward();
+        const float yaw = std::atan2(forward.x, forward.z);
+        auto& footprint = ocean.hullExclusion;
+        footprint.centerX = center.x;
+        footprint.centerZ = center.z;
+        footprint.sinYaw = std::sin(yaw);
+        footprint.cosYaw = std::cos(yaw);
+        footprint.halfLength = rig.footprintHalfLength;
+        footprint.halfBeam = rig.footprintHalfBeam;
+
+        // Centered covariance form of the least-squares fit y = h0 + gx*x + gz*z.
+        double x = 0, z = 0, h = 0, xx = 0, xz = 0, zz = 0, xh = 0, zh = 0;
+        for (std::size_t i = 0; i < rig.water.size(); ++i) {
+            const double dx = double(rig.waterLocations[i].x) - center.x;
+            const double dz = double(rig.waterLocations[i].z) - center.z;
+            const double height = rig.water[i];
+            x += dx;
+            z += dz;
+            h += height;
+            xx += dx * dx;
+            xz += dx * dz;
+            zz += dz * dz;
+            xh += dx * height;
+            zh += dz * height;
+        }
+        const double inverseCount = 1.0 / static_cast<double>(rig.water.size());
+        x *= inverseCount;
+        z *= inverseCount;
+        h *= inverseCount;
+        xx = xx * inverseCount - x * x;
+        xz = xz * inverseCount - x * z;
+        zz = zz * inverseCount - z * z;
+        xh = xh * inverseCount - x * h;
+        zh = zh * inverseCount - z * h;
+        const double det = xx * zz - xz * xz;
+        const double gx = det > 1e-12 ? (zz * xh - xz * zh) / det : 0.0;
+        const double gz = det > 1e-12 ? (xx * zh - xz * xh) / det : 0.0;
+        footprint.centerY = static_cast<float>(h - gx * x - gz * z);
+        footprint.pitch = static_cast<float>(std::atan(gx * forward.x + gz * forward.z));
+        footprint.roll = static_cast<float>(std::atan(gx * footprint.cosYaw - gz * footprint.sinYaw));
+    }
+
+    std::vector<VesselWash::Propulsor> UsvRig::propulsors() const {
+        const auto& rig = *pimpl_;
+        const float speed = rig.forward().dot(rig.velocityValue);
+        const float thrust = rig.powered
+                ? rig.throttleValue * rig.thrustMax(speed) * (1.f - 1.6f * rig.bucketValue)
+                : rig.resistance(speed);
+        const Vector3 bodyThrust(thrust * std::cos(rig.steeringValue), 0, -thrust * std::sin(rig.steeringValue));
+        std::vector<VesselWash::Propulsor> result;
+        result.push_back({"jet", rig.toWorld(rig.jetAt), mul(rig.orientationValue, bodyThrust), rig.nozzleRadius, true});
+        if (std::abs(rig.bowThruster) > 0.05f) {
+            result.push_back({"bow_thruster", rig.toWorld(rig.bowThrusterAt),
+                              mul(rig.orientationValue, {0, 0, rig.bowThrusterForce * rig.bowThruster}),
+                              rig.bowThrusterRadius, false});
+        }
+        return result;
     }
 
     void UsvRig::setTarget(float x, float z, float heading, float vx, float vz,

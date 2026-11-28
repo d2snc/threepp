@@ -447,6 +447,7 @@ int main() {
         auto otterResult = loader.load("/assets/usv/otter.glb");
         if (!marinerResult || !otterXResult || !otterResult) throw std::runtime_error("failed to load USV GLB assets");
         auto boat = marinerResult->scene;
+        auto* jetSteering = boat->getObjectByName("jet_steering");
         auto otterX = otterXResult->scene;
         auto otter = otterResult->scene;
         auto wreck = otterX->clone();
@@ -734,17 +735,13 @@ int main() {
             }
             rig.advance(dt, std::max(1, static_cast<int>(std::ceil(dt * 240.f))));
             rig.place(*boat);
+            if (jetSteering) jetSteering->rotation.y = rig.steering();
+            rig.updateFootprint(*ocean);
             ocean->warpToward(rig.position().x, rig.position().z, 0.07f);
             Vector3 forward(1, 0, 0);
             forward.applyQuaternion(rig.orientation());
             ocean->clearWakeSources();
-            marine::VesselWash::Propulsor jet;
-            jet.name = "waterjet";
-            jet.position = rig.toWorld(Vector3(-2.8f, 0.16f, 0.f));
-            jet.force = Vector3(forward).multiplyScalar(std::max(rig.throttle(), 0.f) * 7500.f);
-            jet.radius = 0.075f;
-            jet.jet = true;
-            wash.update(dt, Vector3(rig.position().x, 0.f, rig.position().z), forward, rig.velocity(), {jet});
+            wash.update(dt, rig.position(), forward, rig.velocity(), rig.propulsors());
 
             const float trafficAngle = 0.012f * static_cast<float>(simTime) + 1.f;
             const Vector3 otterXPosition(430.f + 210.f * std::cos(trafficAngle), 0.f,
