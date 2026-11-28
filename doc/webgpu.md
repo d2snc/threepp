@@ -54,6 +54,12 @@ zoom. The ImGui panel controls throttle, steering, autopilot, the PPI, sonar mul
 render resolution. Keyboard shortcuts remain available (W/S throttle, A/D steering, P autopilot,
 N north-up, L labels, M multipath, 1–4 radar range).
 
+The USV target validates the local assets against `examples/webgpu/usv_assets.json` before linking.
+If files are missing, the build prints the generator commands. The asset bundle contains the
+Ålesund survey data, GLBs and boat specifications with their hydrostatics. The local server sends
+the 28.6 MiB gzip bundle when the browser accepts it. Source-only rebuilds reuse the existing
+bundle. The terrain and the packaged assets are local build outputs.
+
 The URL accepts `rain=1`, `array=1`, `start=<metres along route>`, and `renderScale=<0.35–1.0>`.
 Use `eye=x,y,z` and `target=x,y,z` for a specified view in world coordinates. For example:
 

@@ -1,4 +1,5 @@
-# add_webgpu_page(NAME <name> [SOURCES <files>...] [PRELOAD <dir>@<mount>...] [LINK_IMGUI] [TEST])
+# add_webgpu_page(NAME <name> [SOURCES <files>...] [PRELOAD <dir>@<mount>...]
+#                 [ASSET_LOADER <file>] [LINK_IMGUI] [TEST])
 #
 # A browser page for the WebGPU backend: <name>.html (+ .js, .wasm) in the
 # runtime output directory, built on examples/webgpu/webgpu_shell.html. The
@@ -10,7 +11,7 @@
 function(add_webgpu_page)
 
     set(flags LINK_IMGUI TEST)
-    set(oneValueArgs NAME)
+    set(oneValueArgs NAME ASSET_LOADER)
     set(multiValueArgs SOURCES PRELOAD)
     cmake_parse_arguments(arg "${flags}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -25,10 +26,19 @@ function(add_webgpu_page)
         target_link_libraries("${arg_NAME}" PRIVATE imgui::imgui)
     endif ()
 
+    set(webgpuRuntimeMethods requestFullscreen HEAPU8 HEAPF32)
+    if (arg_ASSET_LOADER)
+        list(APPEND webgpuRuntimeMethods FS_createPath FS_createDataFile addRunDependency removeRunDependency)
+        target_link_options("${arg_NAME}" PRIVATE
+                "SHELL:--pre-js \"${arg_ASSET_LOADER}\""
+                "SHELL:-sFORCE_FILESYSTEM=1")
+        set_property(TARGET "${arg_NAME}" APPEND PROPERTY LINK_DEPENDS "${arg_ASSET_LOADER}")
+    endif ()
+    list(JOIN webgpuRuntimeMethods "," webgpuRuntimeMethods)
     target_link_options("${arg_NAME}" PRIVATE
             "SHELL:-sUSE_GLFW=3"
             "SHELL:-sNO_DISABLE_EXCEPTION_CATCHING"
-            "SHELL:-sEXPORTED_RUNTIME_METHODS=[requestFullscreen,HEAPU8,HEAPF32]"
+            "SHELL:-sEXPORTED_RUNTIME_METHODS=[${webgpuRuntimeMethods}]"
             "SHELL:--shell-file \"${PROJECT_SOURCE_DIR}/examples/webgpu/webgpu_shell.html\""
             "$<$<CONFIG:Debug>:-sASSERTIONS>")
     foreach (preload ${arg_PRELOAD})
