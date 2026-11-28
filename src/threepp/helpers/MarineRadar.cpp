@@ -46,8 +46,8 @@ void MarineRadar::rebuild() {
     ringHeading_.assign(spokes, 0.f);
     ringExtent_.assign(spokes, 0u);
     started_ = false;
-    // A slot in flight was traced for the old geometry: it is dropped, never
-    // folded into the new ring (the renderer reclaims its scan slot).
+    // Drain the old scan when it settles, without folding it into the new ring.
+    if (handle_ >= 0) obsoleteHandles_.push_back(handle_);
     handle_ = -1;
     lastSpokes_.clear();
     builtRangeBins_ = model.rangeBins;
@@ -102,9 +102,8 @@ unsigned MarineRadar::update(SensorRayTracer& tracer) {
     if (!started_ || rewound) {
         // First call, or the clock went back (by any amount: an episode
         // reset): start the sweep here. The picture is of a time that has
-        // not happened yet, so it goes too. A trace in flight is of the old
-        // timeline: it is dropped as rebuild() drops one, not read back,
-        // which would wait on its fence for rows that are traced again.
+        // not happened yet, so it goes too. Drain any old scan separately.
+        if (handle_ >= 0) obsoleteHandles_.push_back(handle_);
         handle_ = -1;
         if (started_) image_.reset(image_.spokes, image_.bins, image_.minRange, image_.maxRange);
         started_ = true;
@@ -113,7 +112,12 @@ unsigned MarineRadar::update(SensorRayTracer& tracer) {
         tracedUpTo_ = nextFire_;
     }
 
-    if (handle_ >= 0 && (tracer.scanLidarReady(handle_) || ++framesWaiting_ > 3)) collect(tracer);
+    std::erase_if(obsoleteHandles_, [&](int handle) {
+        if (!tracer.scanLidarReady(handle)) return false;
+        tracer.scanLidarCollect(handle, returns_);
+        return true;
+    });
+    if (handle_ >= 0 && tracer.scanLidarReady(handle_)) collect(tracer);
 
     // A stall of more than a revolution: drop what can no longer be shown.
     if (now - nextSpoke_ > static_cast<std::int64_t>(spokes)) {
@@ -204,18 +208,19 @@ void MarineRadar::fire(SensorRayTracer& tracer, std::int64_t upTo) {
         pendingFirst_ = nextFire_;
         pendingCount_ = count;
         nextFire_ += count;
-        framesWaiting_ = 0;
     }
 }
 
 void MarineRadar::collect(SensorRayTracer& tracer) {
     const int h = handle_;
     handle_ = -1;
-    ++scansCollected_;
     returns_.clear();
-    if (!tracer.scanLidarCollect(h, returns_)) return;
     const unsigned per = synth_->raysPerSlot();
-    if (returns_.size() < static_cast<std::size_t>(per) * pendingCount_) return;
+    if (!tracer.scanLidarCollect(h, returns_) || returns_.size() < static_cast<std::size_t>(per) * pendingCount_) {
+        nextFire_ = pendingFirst_;
+        return;
+    }
+    ++scansCollected_;
     const unsigned spokes = image_.spokes;
     const auto bins = static_cast<std::size_t>(image_.bins);
     // The rain is where it was when the scene was traced. No weather at all

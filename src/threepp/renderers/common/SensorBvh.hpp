@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace threepp::sensor {
@@ -93,6 +94,9 @@ namespace threepp::sensor {
 
     public:
         explicit SensorTlas(std::vector<TlasSource> instances, std::uint32_t leafSize = 4);
+
+        // Refit the same topology with new bounds indexed by instanceIndex.
+        void refit(std::span<const TlasSource> bounds);
 
         [[nodiscard]] const std::vector<BvhNode>& nodes() const { return nodes_; }
         [[nodiscard]] const std::vector<std::uint32_t>& instanceIndices() const { return instanceIndices_; }

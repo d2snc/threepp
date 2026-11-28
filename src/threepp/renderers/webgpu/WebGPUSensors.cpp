@@ -60,6 +60,8 @@ namespace threepp::webgpu {
         const std::array<float, 4> zeros{};
         oceanDummyBuffer_ = uploadBuffer(zeros.data(), sizeof(zeros), wgpu::BufferUsage::Storage,
                                          "threepp sensor disabled ocean field");
+        emptySceneBuffer_ = uploadBuffer(nullptr, sizeof(GpuInstance), wgpu::BufferUsage::Storage,
+                                         "threepp sensor empty geometry");
     }
 
     void Sensors::reset() {
@@ -69,6 +71,8 @@ namespace threepp::webgpu {
         tlasNodeBuffer_ = nullptr;
         instanceRefBuffer_ = nullptr;
         instanceBuffer_ = nullptr;
+        tlas_.reset();
+        tlasMeshes_.clear();
         tlasNodeCount_ = 0;
         instanceRefCount_ = 0;
         instanceCount_ = 0;
@@ -76,6 +80,7 @@ namespace threepp::webgpu {
         ocean_ = nullptr;
         oceanInfoBuffer_ = nullptr;
         oceanDummyBuffer_ = nullptr;
+        emptySceneBuffer_ = nullptr;
         for (auto& slot: slots_) {
             // Pending readbacks settle as failures; their callbacks check the
             // generation, so bumping it here detaches them from the slot.
@@ -126,7 +131,7 @@ namespace threepp::webgpu {
             context_->queue.WriteBuffer(buffer, 0, data, alignTo(bytes, 4u));
             return;
         }
-        buffer = uploadBuffer(data, static_cast<std::size_t>(std::max<std::uint64_t>(size, bytes * 3 / 2)),
+        buffer = uploadBuffer(nullptr, static_cast<std::size_t>(std::max<std::uint64_t>(size, bytes * 3 / 2)),
                               wgpu::BufferUsage::Storage, label);
         context_->queue.WriteBuffer(buffer, 0, data, alignTo(bytes, 4u));
     }
@@ -301,6 +306,8 @@ namespace threepp::webgpu {
 
         std::vector<GpuInstance> instancesCpu;
         std::vector<sensor::TlasSource> bounds;
+        std::vector<std::pair<unsigned, std::size_t>> meshKeys;
+        meshKeys.reserve(meshes.size());
         auto addInstance = [&](Mesh& mesh, const SensorGeometry& geometry, const Matrix4& model) {
             GpuInstance instance{};
             instance.model = model.elements;
@@ -321,6 +328,7 @@ namespace threepp::webgpu {
             const auto& geometry = geometries_.at(mesh->geometry()->id);
             if (!geometry.resident) continue;
             if (auto* instanced = dynamic_cast<InstancedMesh*>(mesh)) {
+                meshKeys.emplace_back(mesh->id, instanced->count());
                 Matrix4 local, model;
                 for (std::size_t i = 0; i < instanced->count(); ++i) {
                     instanced->getMatrixAt(i, local);
@@ -328,26 +336,29 @@ namespace threepp::webgpu {
                     addInstance(*mesh, geometry, model);
                 }
             } else {
+                meshKeys.emplace_back(mesh->id, 1u);
                 addInstance(*mesh, geometry, *mesh->matrixWorld);
             }
         }
         if (instancesCpu.empty()) {
-            sceneReady_ = false;
+            tlasNodeCount_ = instanceRefCount_ = instanceCount_ = 0;
+            sceneReady_ = ocean_ != nullptr;
             return;
         }
-        sensor::SensorTlas tlas(std::move(bounds));
-        if (tlas.empty()) {
-            sceneReady_ = false;
-            return;
+        if (tlas_ && meshKeys == tlasMeshes_) {
+            tlas_->refit(bounds);
+        } else {
+            tlas_.emplace(std::move(bounds));
+            tlasMeshes_ = std::move(meshKeys);
+            writeOrGrow(instanceRefBuffer_, tlas_->instanceIndices().data(),
+                        tlas_->instanceIndices().size() * sizeof(std::uint32_t), "threepp sensor instance refs");
         }
-        writeOrGrow(tlasNodeBuffer_, tlas.nodes().data(), tlas.nodes().size() * sizeof(sensor::BvhNode),
+        writeOrGrow(tlasNodeBuffer_, tlas_->nodes().data(), tlas_->nodes().size() * sizeof(sensor::BvhNode),
                     "threepp sensor TLAS nodes");
-        writeOrGrow(instanceRefBuffer_, tlas.instanceIndices().data(),
-                    tlas.instanceIndices().size() * sizeof(std::uint32_t), "threepp sensor instance refs");
         writeOrGrow(instanceBuffer_, instancesCpu.data(), instancesCpu.size() * sizeof(GpuInstance),
                     "threepp sensor instances");
-        tlasNodeCount_ = static_cast<std::uint32_t>(tlas.nodes().size());
-        instanceRefCount_ = static_cast<std::uint32_t>(tlas.instanceIndices().size());
+        tlasNodeCount_ = static_cast<std::uint32_t>(tlas_->nodes().size());
+        instanceRefCount_ = static_cast<std::uint32_t>(tlas_->instanceIndices().size());
         instanceCount_ = static_cast<std::uint32_t>(instancesCpu.size());
         sceneReady_ = true;
     }
@@ -407,11 +418,10 @@ namespace threepp::webgpu {
         readback.size = outputBytes;
         readback.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
         slot.readbackBuffer = context_->device.CreateBuffer(&readback);
-        const std::array<std::uint32_t, 4> info{slot.resultCount, 0, 0, 0};
+        const std::array<std::uint32_t, 4> info{slot.resultCount, tlasNodeCount_, 0, 0};
         slot.infoBuffer = uploadBuffer(info.data(), sizeof(info), wgpu::BufferUsage::Uniform, "threepp sensor scan info");
 
-        // The TLAS binding covers exactly the current tree: the kernel walks
-        // arrayLength(&tlasNodes) nodes, and the buffer may be larger.
+        // A sea-only scene binds empty geometry and has zero TLAS nodes.
         GpuOcean oceanInfo;
         wgpu::Buffer oceanHeights = oceanDummyBuffer_;
         Oceans::SensorData oceanData;
@@ -430,15 +440,20 @@ namespace threepp::webgpu {
         context_->queue.WriteBuffer(oceanInfoBuffer_, 0, &oceanInfo, sizeof(oceanInfo));
 
         std::array<wgpu::BindGroupEntry, 10> entries{};
-        const std::array<wgpu::Buffer, 10> buffers{tlasNodeBuffer_, instanceRefBuffer_, instanceBuffer_, nodes_.buffer,
-                                                   triangles_.buffer, slot.rayBuffer, slot.outputBuffer,
-                                                   slot.infoBuffer, oceanInfoBuffer_, oceanHeights};
+        const bool hasInstances = tlasNodeCount_ > 0;
+        const std::array<wgpu::Buffer, 10> buffers{
+                hasInstances ? tlasNodeBuffer_ : emptySceneBuffer_,
+                hasInstances ? instanceRefBuffer_ : emptySceneBuffer_,
+                hasInstances ? instanceBuffer_ : emptySceneBuffer_,
+                hasInstances ? nodes_.buffer : emptySceneBuffer_,
+                hasInstances ? triangles_.buffer : emptySceneBuffer_,
+                slot.rayBuffer, slot.outputBuffer, slot.infoBuffer, oceanInfoBuffer_, oceanHeights};
         const std::array<std::uint64_t, 10> sizes{
-                tlasNodeCount_ * kRecordBytes,
+                std::max(1u, tlasNodeCount_) * kRecordBytes,
                 std::max<std::uint64_t>(16u, alignTo(instanceRefCount_ * sizeof(std::uint32_t), 4u)),
-                instanceCount_ * sizeof(GpuInstance),
-                nodes_.buffer.GetSize(),
-                triangles_.buffer.GetSize(),
+                std::max(1u, instanceCount_) * sizeof(GpuInstance),
+                buffers[3].GetSize(),
+                buffers[4].GetSize(),
                 slot.rayBuffer.GetSize(),
                 slot.outputBuffer.GetSize(),
                 sizeof(info),
@@ -491,12 +506,15 @@ namespace threepp::webgpu {
         const auto slotIndex = static_cast<std::uint32_t>(handle) & 3u;
         const auto generation = static_cast<std::uint32_t>(handle) >> 2u;
         const auto& slot = slots_[slotIndex];
-        return slot.occupied && slot.generation == generation && slot.ready.load(std::memory_order_acquire);
+        // A stale ticket (including one invalidated during device recovery) is
+        // settled. Collection will return false and lets its owner fire again.
+        return !slot.occupied || slot.generation != generation || slot.ready.load(std::memory_order_acquire);
     }
 
     bool Sensors::collectScan(int handle, std::vector<LidarReturn>& results, std::vector<LidarReturn>* cleanResults) {
         if (!scanReady(handle)) return false;
         auto& slot = slots_[static_cast<std::uint32_t>(handle) & 3u];
+        if (!slot.occupied || slot.generation != (static_cast<std::uint32_t>(handle) >> 2u)) return false;
         results.assign(slot.resultCount, miss());
         if (slot.gpu && slot.resultCount) {
             const auto bytes = static_cast<std::size_t>(slot.resultCount) * sizeof(GpuHit);

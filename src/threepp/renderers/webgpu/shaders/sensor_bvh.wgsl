@@ -33,7 +33,7 @@ struct Hit {
     normal: vec3<f32>, instanceId: i32,
     returnNo: i32, returnKind: i32, pad0: u32, pad1: u32,
 };
-struct ScanInfo { rayCount: u32, pad0: u32, pad1: u32, pad2: u32 };
+struct ScanInfo { rayCount: u32, tlasCount: u32, pad1: u32, pad2: u32 };
 struct OceanInfo {
     counts: vec4u, // cascade dimensions, active mask
     offsets: vec4u, // vec2 offsets in the packed height field
@@ -225,7 +225,7 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         bestId = ocean.ids.x;
     }
     var tlasIndex = 0u;
-    while (tlasIndex < arrayLength(&tlasNodes)) {
+    while (tlasIndex < scan.tlasCount) {
         let top = tlasNodes[tlasIndex];
         if (!boxHit(top, ray.origin, ray.direction, ray.minDistance, best)) {
             tlasIndex = top.escape;
@@ -255,7 +255,9 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
                     let distance = triangleHit(tri, localOrigin, localDirection, ray.minDistance, best);
                     if (distance >= 0.0 && distance < best) {
                         best = distance;
-                        var normal = normalize((instance.model * vec4<f32>(cross(tri.e1, tri.e2), 0.0)).xyz);
+                        let inv = instance.inverseModel;
+                        let normalMatrix = transpose(mat3x3f(inv[0].xyz, inv[1].xyz, inv[2].xyz));
+                        var normal = normalize(normalMatrix * cross(tri.e1, tri.e2));
                         if (dot(normal, ray.direction) > 0.0) { normal = -normal; }
                         bestNormal = normal;
                         bestId = instance.instanceId;

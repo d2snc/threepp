@@ -981,6 +981,11 @@ namespace threepp {
     void WebGPURenderer::scanLidar(const std::vector<LidarBeam>& beams, std::vector<LidarReturn>& results,
                                    const LidarParams& params, std::vector<LidarReturn>* cleanResults) {
         const int handle = scanLidarBegin(beams, params);
+        if (handle == SensorRayTracer::kNoScan) {
+            results.clear();
+            if (cleanResults) cleanResults->clear();
+            return;
+        }
         while (!scanLidarReady(handle)) emscripten_sleep(0);
         scanLidarCollect(handle, results, cleanResults);
     }

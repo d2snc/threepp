@@ -162,15 +162,36 @@ int main() {
             report.check(shortHits.size() == 1 && shortHits[0].hitInstanceId == -1,
                          "maxRange 5 m does not reach the box at 9.5 m: " +
                                  (shortHits.empty() ? std::string("no return") : describe(shortHits[0])));
-            scene.remove(*front);
+            front->position.z = -14.f;
             stage = 2;
             frame = 0;
             return;
         }
         std::vector<LidarReturn> hits;
-        renderer.scanLidar({beam(0, 0, -1)}, hits, params);
-        report.check(hits.size() == 1 && hits[0].hitInstanceId == 8 && std::abs(hits[0].distance - 19.5f) < 1e-3f,
-                     "with the front box removed the ray reaches the back one: " +
+        if (stage == 2) {
+            renderer.scanLidar({beam(0, 0, -1)}, hits, params);
+            report.check(hits.size() == 1 && hits[0].hitInstanceId == 7 && std::abs(hits[0].distance - 13.5f) < 1e-4f,
+                         "the TLAS is refitted after moving the front box: " +
+                                 (hits.empty() ? std::string("no return") : describe(hits[0])));
+            scene.remove(*front);
+            stage = 3;
+            return;
+        }
+        if (stage == 3) {
+            renderer.scanLidar({beam(0, 0, -1)}, hits, params);
+            report.check(hits.size() == 1 && hits[0].hitInstanceId == 8 && std::abs(hits[0].distance - 19.5f) < 1e-4f,
+                         "with the front box removed the ray reaches the back one: " +
+                                 (hits.empty() ? std::string("no return") : describe(hits[0])));
+            scene.remove(*back);
+            scene.remove(*unlabelled);
+            scene.remove(*instances);
+            ocean->wakePatches[0].size = 0.f;
+            stage = 4;
+            return;
+        }
+        renderer.scanLidar({beam(0, -1, 0)}, hits, params);
+        report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 && std::abs(hits[0].distance - 1.5f) < 1e-4f,
+                     "the FFT sea remains traceable with an empty TLAS: " +
                              (hits.empty() ? std::string("no return") : describe(hits[0])));
         report.note("status: " + renderer.statusMessage());
         report.publish();

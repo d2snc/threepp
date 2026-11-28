@@ -234,6 +234,34 @@ SensorTlas::SensorTlas(std::vector<TlasSource> instances, std::uint32_t leafSize
     source_.shrink_to_fit();
 }
 
+void SensorTlas::refit(std::span<const TlasSource> bounds) {
+    auto mergeNode = [](Bounds& extent, const BvhNode& node) {
+        extent.point({node.minX, node.minY, node.minZ});
+        extent.point({node.maxX, node.maxY, node.maxZ});
+    };
+    // Preorder layout: both children have already been refitted when walking backwards.
+    for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it) {
+        auto& node = *it;
+        Bounds extent;
+        if (node.count == 0) {
+            mergeNode(extent, nodes_[node.first]);
+            mergeNode(extent, nodes_[nodes_[node.first].escape]);
+        } else {
+            for (std::uint32_t i = node.first; i < node.first + node.count; ++i) {
+                const auto& instance = bounds[instanceIndices_[i]];
+                extent.point(instance.min);
+                extent.point(instance.max);
+            }
+        }
+        node.minX = extent.lo.x;
+        node.minY = extent.lo.y;
+        node.minZ = extent.lo.z;
+        node.maxX = extent.hi.x;
+        node.maxY = extent.hi.y;
+        node.maxZ = extent.hi.z;
+    }
+}
+
 std::uint32_t SensorTlas::build(std::uint32_t begin, std::uint32_t end) {
     const auto index = static_cast<std::uint32_t>(nodes_.size());
     nodes_.emplace_back();

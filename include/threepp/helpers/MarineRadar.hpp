@@ -71,8 +71,7 @@ namespace threepp {
         [[nodiscard]] float headingDeg() const { return heading_; }
         [[nodiscard]] unsigned raysPerSlot() const { return synth_->raysPerSlot(); }
         [[nodiscard]] const MarineRadarSynthesizer& synthesizer() const { return *synth_; }
-        // Traces taken delivery of since construction, each one a readback
-        // that waits on its fence if the GPU has not finished it.
+        // Traces successfully collected since construction.
         [[nodiscard]] std::uint64_t scansCollected() const { return scansCollected_; }
 
     private:
@@ -100,7 +99,7 @@ namespace threepp {
         float builtMinRange_ = 0.f, builtMaxRange_ = 0.f;
 
         int handle_ = -1;
-        int framesWaiting_ = 0;
+        std::vector<int> obsoleteHandles_;
         std::uint64_t scansCollected_ = 0;
         std::int64_t pendingFirst_ = 0;
         unsigned pendingCount_ = 0;

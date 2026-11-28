@@ -157,6 +157,8 @@ namespace threepp::webgpu {
         wgpu::Buffer tlasNodeBuffer_;
         wgpu::Buffer instanceRefBuffer_;
         wgpu::Buffer instanceBuffer_;
+        std::optional<sensor::SensorTlas> tlas_;
+        std::vector<std::pair<unsigned, std::size_t>> tlasMeshes_;
         std::uint32_t tlasNodeCount_ = 0;
         std::uint32_t instanceRefCount_ = 0;
         std::uint32_t instanceCount_ = 0;
@@ -164,6 +166,7 @@ namespace threepp::webgpu {
         DisplacedMesh* ocean_ = nullptr;
         wgpu::Buffer oceanInfoBuffer_;
         wgpu::Buffer oceanDummyBuffer_;
+        wgpu::Buffer emptySceneBuffer_;
         std::unordered_map<unsigned, std::uint32_t> instanceIds_;// keyed by Object3D::id
         std::array<ScanSlot, 4> slots_{};
         std::uint32_t nextScan_ = 0;
