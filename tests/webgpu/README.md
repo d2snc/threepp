@@ -56,6 +56,7 @@ gets a `Session` with `goto`, `verdict`, `eval`, `wait_for`, `drag`, `key`, `scr
 | `webgpu_test_resize`          | `setSize`, `setPixelRatio`, `setRenderScale`, viewport and scissor      |
 | `webgpu_test_device_loss`     | `simulateDeviceLoss()` is reported, the renderer recovers and draws correctly |
 | `webgpu_test_sensors`         | `SensorRayTracer`: nearest hit with distance, normal and instance id (InstancedMesh and procedural FFT ocean + producer wake too), misses, maxRange, four scans in flight, a removed object |
+| `webgpu_test_calibration`     | radar and sonar sphere echoes from the GPU BVH within 0.5 dB of the analytic sphere with paired seeds |
 | `webgpu_test_cache`           | objects replaced every frame leave the GPU caches and the sensor BVH set, as streamed terrain tiles must |
 | `webgpu_test_shadows`         | four cascades, off-camera caster coverage and the cast/receive/global switches |
 | `webgpu_test_temporal`        | temporal upscale, convergence, disocclusion, history resets and the disabled path |

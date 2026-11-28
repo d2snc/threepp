@@ -79,6 +79,15 @@ height grids. To score that capture with the Python demo's ground-truth checks:
 python3 scripts/usv_web_truth.py usv_audit.bin --out usv_spatial_truth.json
 ```
 
+To download the same audit automatically in Chrome headless:
+
+```shell
+python3 tests/webgpu/run_browser_tests.py --build build/wasm-webgpu \
+  -k usv_radar_sonar_web_shot --usv-shot-seconds 12 --out build/usv-audit
+python3 scripts/usv_web_truth.py build/usv-audit/usv_radar_sonar_web_shot/usv_audit.bin \
+  --out build/usv-audit/usv_spatial_truth.json
+```
+
 ## Browsers
 
 Chrome and Edge on the desktop. On Linux, Chrome needs `--enable-unsafe-webgpu

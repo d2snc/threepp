@@ -588,6 +588,13 @@ def test_ocean(s: Session):
     return s.verdict(timeout=180)
 
 
+@case("webgpu_test_calibration", "radar and sonar spheres: WebGPU BVH echoes agree with analytic hits within 0.5 dB",
+      timeout=180)
+def test_calibration(s: Session):
+    s.goto("webgpu_test_calibration.html")
+    return s.verdict(timeout=165)
+
+
 @case("webgpu_smoke_present", "webgpu_smoke presents to the canvas, OrbitControls follow a drag, Shift+F goes fullscreen")
 def test_smoke_present(s: Session):
     s.goto("webgpu_smoke.html")
@@ -722,13 +729,13 @@ def test_usv_runs(s: Session):
 
 
 @case("usv_radar_sonar_web_shot", "a fixed camera and simulation time produce four downloadable files", timeout=180)
-def test_usv_shot(s: Session):
-    s.goto("usv_radar_sonar_web.html?shot=0.25&audit=1&renderScale=0.35&eye=430,18,635&target=430,0,690")
+def test_usv_shot(s: Session, seconds=0.25):
+    s.goto(f"usv_radar_sonar_web.html?shot={seconds}&audit=1&renderScale=0.35&eye=430,18,635&target=430,0,690")
     raw = s.wait_for("window.__threeppUsvShot?.state === 'ready' ? JSON.stringify(window.__threeppUsvShot) : ''",
-                     150, describe="the USV frame, PPI, fan and JSON being available")
+                     max(150, 90 * seconds), describe="the USV frame, PPI, fan and JSON being available")
     shot = json.loads(raw)
     truth = shot["truth"]
-    s.expect(truth["time"] == 0.25, f"capture overshot the requested time: {truth['time']}")
+    s.expect(truth["time"] == seconds, f"capture missed the requested time: {truth['time']}")
     s.expect(truth["camera"] == {"eye": [430, 18, 635], "target": [430, 0, 690]}, f"camera pose: {truth['camera']}")
     s.expect(truth["radar"]["scans_collected"] > 0 and truth["sonar"]["pings"] > 0, f"sensor counts: {truth}")
     names = {"usv.png", "usv_ppi.png", "usv_sonar.png", "usv_truth.json"}
@@ -757,7 +764,8 @@ def test_usv_shot(s: Session):
         while not expected.is_file() and time.monotonic() < until:
             s.sleep(0.25)
         s.expect(expected.is_file() and expected.stat().st_size == audit["bytes"], "audit file download failed")
-    return f"t={truth['time']}, fixed camera, {len(names)} links, decoded PNG sizes {image_sizes}"
+    return (f"t={truth['time']}, {truth['radar']['scans_collected']} radar scans, {truth['sonar']['pings']} sonar pings, "
+            f"fixed camera, decoded PNG sizes {image_sizes}")
 
 
 @case("usv_radar_sonar_web_performance", "1600x900, 30 FPS, p95 < 50 ms, 9 sonar frames/s and a 24 rpm radar",
@@ -810,19 +818,24 @@ def run_case(spec: dict, args, root: pathlib.Path, out_dir: pathlib.Path | None)
         browser = Browser(args.chrome, args.gpu, args.chrome_arg, args.verbose, args.features, args.headed)
         session = Session(browser, server, out_dir, spec["name"])
         result = {}
+        run = spec["run"]
+        timeout = spec["timeout"]
+        if spec["name"] == "usv_radar_sonar_web_shot":
+            run = lambda session: test_usv_shot(session, args.usv_shot_seconds)
+            timeout = max(timeout, 90 * args.usv_shot_seconds + 30)
 
         def body():
             try:
-                result["details"] = spec["run"](session)
+                result["details"] = run(session)
             except BaseException as error:  # noqa: BLE001 - reported below
                 result["error"] = error
                 result["trace"] = traceback.format_exc()
 
         worker = threading.Thread(target=body, daemon=True)
         worker.start()
-        worker.join(spec["timeout"] * args.timeout_scale)
+        worker.join(timeout * args.timeout_scale)
         if worker.is_alive():
-            raise CaseFailure(f"case exceeded its {spec['timeout'] * args.timeout_scale:.0f} s budget")
+            raise CaseFailure(f"case exceeded its {timeout * args.timeout_scale:.0f} s budget")
         if "error" in result:
             error = result["error"]
             if isinstance(error, (CaseFailure, CdpError)):
@@ -912,6 +925,8 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="print each case's console")
     parser.add_argument("--include-slow", action="store_true",
                         help="also run the full USV scene tests (requires the local asset pack)")
+    parser.add_argument("--usv-shot-seconds", type=float, default=0.25,
+                        help="simulation time for the USV capture test; use 12 for spatial scoring")
     probe = parser.add_argument_group("ad-hoc probe")
     probe.add_argument("--probe", metavar="PAGE", help="load PAGE (with query), wait, print logs; no verdict")
     probe.add_argument("--wait", type=float, default=15.0, help="probe: seconds to wait")
@@ -921,6 +936,8 @@ def main() -> int:
     probe.add_argument("--clip-canvas", action="store_true", help="probe: clip the screenshot to #canvas")
     probe.add_argument("--no-isolation", action="store_true", help="probe: serve without COOP/COEP")
     args = parser.parse_args()
+    if not 0 < args.usv_shot_seconds <= 300:
+        parser.error("--usv-shot-seconds must be in (0, 300]")
 
     root = pathlib.Path(args.root).resolve() if args.root else (pathlib.Path(args.build) / "bin").resolve()
     if args.list:
