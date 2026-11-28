@@ -6,12 +6,19 @@
 #include "threepp/extras/marine/UsvRig.hpp"
 #include "threepp/extras/marine/VesselWash.hpp"
 #include "threepp/extras/terrain/GeoScene.hpp"
+#include "threepp/geometries/ConeGeometry.hpp"
+#include "threepp/geometries/CylinderGeometry.hpp"
+#include "threepp/geometries/IcosahedronGeometry.hpp"
+#include "threepp/geometries/OctahedronGeometry.hpp"
 #include "threepp/helpers/ImagingSonar.hpp"
 #include "threepp/helpers/MarineRadar.hpp"
 #include "threepp/lights/AmbientLight.hpp"
 #include "threepp/lights/DirectionalLight.hpp"
 #include "threepp/lights/HemisphereLight.hpp"
 #include "threepp/loaders/GLTFLoader.hpp"
+#include "threepp/materials/MeshPhysicalMaterial.hpp"
+#include "threepp/materials/MeshStandardMaterial.hpp"
+#include "threepp/objects/Group.hpp"
 #include "threepp/objects/Mesh.hpp"
 #include "threepp/objects/Ocean.hpp"
 #include "threepp/renderers/WebGPURenderer.hpp"
@@ -43,7 +50,12 @@ namespace {
     constexpr std::uint32_t ID_OWN = 60002;
     constexpr std::uint32_t ID_OTTERX = 60010;
     constexpr std::uint32_t ID_OTTER = 60011;
+    constexpr std::uint32_t ID_BUOY = 60020;
     constexpr std::uint32_t ID_WRECK = 60030;
+    constexpr std::uint32_t ID_ROCK = 60040;
+    constexpr std::uint32_t ID_PROPS = 61000;
+    constexpr std::uint32_t ID_BUILDINGS = 61001;
+    constexpr std::uint32_t ID_BRIDGES = 61002;
 
     EM_JS(double, queryNumber, (const char* key, double fallback), {
         const value = new URLSearchParams(location.search).get(UTF8ToString(key));
@@ -212,6 +224,81 @@ namespace {
         });
     }
 
+    void lightVessel(Object3D& root) {
+        root.traverse([](Object3D& object) {
+            if (dynamic_cast<Mesh*>(&object)) {
+                object.castShadow = true;
+                object.receiveShadow = true;
+            }
+        });
+    }
+
+    void floatOnSea(Object3D& object, const Ocean& ocean, const Vector3& p, float heading, float draft) {
+        constexpr float fore = 1.2f, side = 0.8f;
+        const float fx = std::cos(heading), fz = -std::sin(heading);
+        const float bow = ocean.sampleHeight(p.x + fore * fx, p.z + fore * fz);
+        const float stern = ocean.sampleHeight(p.x - fore * fx, p.z - fore * fz);
+        const float port = ocean.sampleHeight(p.x - side * fz, p.z + side * fx);
+        const float starboard = ocean.sampleHeight(p.x + side * fz, p.z - side * fx);
+        object.position.set(p.x, 0.25f * (bow + stern + port + starboard) - draft, p.z);
+        object.quaternion.setFromEuler(Euler(0.6f * std::atan2(port - starboard, 2.f * side), heading,
+                                              0.6f * std::atan2(bow - stern, 2.f * fore), Euler::YXZ));
+    }
+
+    Vector3 inWater(const terrain::GeoScene& terrain, const Vector3& from, const Vector3& toward) {
+        for (int i = 0; i <= 40; ++i) {
+            auto p = Vector3(from).lerp(toward, i / 40.f);
+            if (terrain.heightAt(p.x, p.z) < -3.f) return p;
+        }
+        return toward;
+    }
+
+    std::shared_ptr<Group> makeBuoy(bool green) {
+        const auto paint = MeshStandardMaterial::create();
+        paint->color = Color(green ? 0x1f7a3a : 0xb3261e);
+        paint->roughness = 0.55f;
+        const auto steel = MeshStandardMaterial::create();
+        steel->color = Color(0x8a8f94);
+        steel->metalness = 0.8f;
+        steel->roughness = 0.35f;
+        auto buoy = Group::create();
+        auto append = [&](const std::shared_ptr<BufferGeometry>& geometry, const std::shared_ptr<Material>& mat,
+                          float y) {
+            auto mesh = Mesh::create(geometry, mat);
+            mesh->position.y = y;
+            buoy->add(mesh);
+        };
+        append(CylinderGeometry::create(0.75f, 0.9f, 1.3f, 24), paint, 0.2f);
+        append(CylinderGeometry::create(0.09f, 0.12f, 2.2f, 10), paint, 1.9f);
+        if (green) append(ConeGeometry::create(0.35f, 0.6f, 16), paint, 3.25f);
+        else append(CylinderGeometry::create(0.3f, 0.3f, 0.5f, 16), paint, 3.25f);
+        append(OctahedronGeometry::create(0.32f), steel, 2.65f);
+        return buoy;
+    }
+
+    struct RockSample {
+        float dx, dz, radius, scaleY, scaleZ, yaw;
+    };
+
+    // NumPy PCG64 seed 7 from the Python scene. The offsets and shapes are
+    // fixed, while their locations on the route still follow the start URL.
+    constexpr RockSample rockSamples[] = {
+            {0.011071380f, 2.688709838f, 1.353254259f, 0.567562157f, 0.920066514f, 5.485915637f},
+            {0.541292423f, 12.061937210f, 1.376776372f, 0.640380486f, 0.921212971f, 1.748512844f},
+            {0.948728241f, -8.374212402f, 1.055003085f, 0.666049206f, 1.198200113f, 4.977916853f},
+            {-17.111004658f, -11.605839658f, 0.736839568f, 0.548063610f, 1.045015842f, 0.275955810f},
+            {1.410759780f, -1.682378502f, 1.012826628f, 0.775150332f, 1.051690502f, 3.228658821f},
+            {-13.771221890f, -4.299779484f, 0.711642358f, 0.707609636f, 0.880242690f, 2.320688031f},
+            {-0.292695345f, 7.959508806f, 0.669907189f, 0.580279791f, 1.152132862f, 3.201486286f},
+            {-11.025502438f, 0.685262073f, 1.315948042f, 0.527448682f, 1.016457529f, 3.188809644f},
+            {-5.773233547f, 18.003748917f, 1.158002474f, 0.517775493f, 0.955052720f, 2.028668255f},
+            {-1.699039128f, 6.146192405f, 0.917390789f, 0.793624365f, 1.035996677f, 3.799753274f},
+            {1.828247494f, -4.169768189f, 0.665866821f, 0.632094040f, 0.895825585f, 2.527689312f},
+            {8.088874849f, 10.306998067f, 0.736504441f, 0.701529549f, 0.920168033f, 5.489203724f},
+            {-4.168528785f, -0.875582331f, 1.429581753f, 0.783484451f, 1.161566715f, 3.577836249f},
+            {-2.251758605f, 13.711764604f, 1.520696253f, 0.665697946f, 0.872220999f, 5.551877296f},
+    };
+
     struct HarbourLoop {
         std::vector<Vector3> points;
         std::vector<float> lengths;
@@ -307,6 +394,12 @@ int main() {
         terrainOptions.cliffShell = false;
         auto terrain = terrain::GeoScene::create(terrainOptions);
         scene->add(terrain);
+        for (const auto& [name, id]: std::array{
+                     std::pair{"geo_urban_props", ID_PROPS},
+                     std::pair{"geo_buildings", ID_BUILDINGS},
+                     std::pair{"geo_road_bridges", ID_BRIDGES}}) {
+            if (auto* root = terrain->getObjectByName(name)) tag(*root, renderer, id);
+        }
 
         auto weather = std::make_shared<Weather>();
         weather->windSpeed = 9.6f;
@@ -331,6 +424,12 @@ int main() {
         oceanOptions.fftSize = 512;
         auto ocean = Ocean::create(oceanOptions);
         ocean->setWeather(*weather);
+        ocean->params.tileSize0 = 320.f;
+        ocean->params.foamAmount = 0.f;
+        if (auto* water = ocean->materialAs<MeshPhysicalMaterial>()) {
+            water->attenuationColor = Color(0.14f, 0.27f, 0.25f);
+            water->attenuationDistance = 3.f;
+        }
         // Producer wake: 256² is fine enough for the Mariner's 0.5 m draft
         // while leaving headroom for radar, sonar and the three FFT cascades.
         // These allocation knobs are latched by the renderer on first use.
@@ -350,9 +449,14 @@ int main() {
         auto boat = marinerResult->scene;
         auto otterX = otterXResult->scene;
         auto otter = otterResult->scene;
+        auto wreck = otterX->clone();
         tag(*boat, renderer, ID_OWN);
         tag(*otterX, renderer, ID_OTTERX);
         tag(*otter, renderer, ID_OTTER);
+        tag(*wreck, renderer, ID_WRECK);
+        lightVessel(*boat);
+        lightVessel(*otterX);
+        lightVessel(*otter);
         scene->add(boat);
         scene->add(otterX);
         scene->add(otter);
@@ -361,9 +465,9 @@ int main() {
                            [&](float x, float z, unsigned mask) { return ocean->sampleHeight(x, z, mask); });
         rig.setDriveEnabled(true);
         HarbourLoop route(*terrain);
-        float routeDistance = static_cast<float>(queryNumber("start", 760));
-        const auto initial = route.at(routeDistance);
-        const auto ahead = route.at(routeDistance + 10.f);
+        const float startDistance = static_cast<float>(queryNumber("start", 760));
+        const auto initial = route.at(startDistance);
+        const auto ahead = route.at(startDistance + 10.f);
         const float initialHeading = std::atan2(-(ahead.z - initial.z), ahead.x - initial.x);
         rig.seat(initial.x, initial.z, initialHeading);
         rig.place(*boat);
@@ -379,8 +483,13 @@ int main() {
                                  static_cast<float>(ocean->wakeField.rippleResolution);
         marine::VesselWash wash(*ocean, 0, washHull, 120.f, std::clamp(rippleSize, 30.f, 90.f));
 
-        MarineRadarModel radarModel = queryFlag("array") ? MarineRadarModel::OpenArray4ft() :
-                                                            MarineRadarModel::Radome24in();
+        const bool openArray = queryFlag("array");
+        MarineRadarModel radarModel = openArray ? MarineRadarModel::OpenArray4ft() : MarineRadarModel::Radome24in();
+        if (!openArray) {
+            radarModel.horizontalBeamwidth = 5.2f;
+            radarModel.verticalBeamwidth = 25.f;
+            radarModel.rpm = 24.f;
+        }
         radarModel.minRange = 25;
         radarModel.maxRange = 1852;
         radarModel.rangeBins = 1024;
@@ -402,10 +511,51 @@ int main() {
         auto sonar = std::make_shared<ImagingSonar>(sonarModel);
         sonar->materials.set(ID_SEA, AcousticMaterial::SeaSurface());
         sonar->materials.set(ID_WRECK, AcousticMaterial::Steel());
+        sonar->materials.set(ID_OTTERX, AcousticMaterial::Steel());
+        sonar->materials.set(ID_OTTER, AcousticMaterial::Steel());
         sonar->position.set(-0.38f, -0.122f, 0);
         Euler sonarEuler(-24.f * PI / 180.f, -0.5f * PI, 0, Euler::YXZ);
         sonar->quaternion.setFromEuler(sonarEuler);
         boat->add(sonar);
+
+        constexpr std::array buoyDistances{360.f, 900.f, 1500.f};
+        constexpr std::array buoyOffsets{30.f, 35.f, -40.f};
+        std::array<std::shared_ptr<Group>, 4> buoys;
+        std::array<Vector3, 4> buoyPositions;
+        for (std::size_t i = 0; i < buoyDistances.size(); ++i) {
+            const auto center = route.at(buoyDistances[i]);
+            buoyPositions[i] = inWater(*terrain, Vector3(center).add(Vector3(0, 0, buoyOffsets[i])), center);
+        }
+        buoyPositions.back().set(370.f, 0.f, 730.f);
+        for (std::uint32_t i = 0; i < buoys.size(); ++i) {
+            buoys[i] = makeBuoy(i % 2u == 0u);
+            tag(*buoys[i], renderer, ID_BUOY + i);
+            radar->materials.set(ID_BUOY + i, RadarMaterial::RadarReflector());
+            sonar->materials.set(ID_BUOY + i, AcousticMaterial::Steel());
+            scene->add(buoys[i]);
+        }
+
+        const auto wreckPoint = route.at(startDistance + 70.f).add(Vector3(0, 0, 6));
+        wreck->position.set(wreckPoint.x, terrain->heightAt(wreckPoint.x, wreckPoint.z) + 0.3f, wreckPoint.z);
+        wreck->quaternion.setFromEuler(Euler(100.f * PI / 180.f, 35.f * PI / 180.f, 8.f * PI / 180.f, Euler::YXZ));
+        scene->add(wreck);
+
+        auto rockMaterial = MeshStandardMaterial::create();
+        rockMaterial->color = Color(0x4a4740);
+        rockMaterial->roughness = 0.95f;
+        for (std::uint32_t i = 0; i < std::size(rockSamples); ++i) {
+            const auto& sample = rockSamples[i];
+            auto p = route.at(startDistance + 30.f + 14.f * static_cast<float>(i));
+            p.x += sample.dx;
+            p.z += sample.dz;
+            auto rock = Mesh::create(IcosahedronGeometry::create(sample.radius, 1), rockMaterial);
+            rock->scale.set(1.f, sample.scaleY, sample.scaleZ);
+            rock->position.set(p.x, terrain->heightAt(p.x, p.z) + 0.3f * sample.radius, p.z);
+            rock->rotation.y = sample.yaw;
+            renderer.setObjectInstanceId(*rock, ID_ROCK + i);
+            sonar->materials.set(ID_ROCK + i, AcousticMaterial::Rock());
+            scene->add(rock);
+        }
 
         WebGPURain webgpuRain;
 
@@ -560,7 +710,7 @@ int main() {
             if (manualInput) autopilot = false;
             if (autopilot) {
                 uiSteeringCommand.reset();
-                routeDistance = route.nearest(rig.position());
+                const float routeDistance = route.nearest(rig.position());
                 const auto target = route.at(routeDistance + 35.f);
                 const auto status = rig.readout();
                 const float heading = status.headingDeg * PI / 180.f;
@@ -596,12 +746,20 @@ int main() {
             jet.jet = true;
             wash.update(dt, Vector3(rig.position().x, 0.f, rig.position().z), forward, rig.velocity(), {jet});
 
-            const float trafficAngle = 0.012f * simTime + 1.f;
-            otterX->position.set(430 + 210 * std::cos(trafficAngle), 0.05f, 690 + 210 * std::sin(trafficAngle));
-            otterX->rotation.y = std::atan2(-std::cos(trafficAngle), -std::sin(trafficAngle));
-            const float shuttle = 0.5f * (1.f - std::cos(0.004f * simTime * 2.f * PI));
+            const float trafficAngle = 0.012f * static_cast<float>(simTime) + 1.f;
+            const Vector3 otterXPosition(430.f + 210.f * std::cos(trafficAngle), 0.f,
+                                         690.f + 210.f * std::sin(trafficAngle));
+            floatOnSea(*otterX, *ocean, otterXPosition, std::atan2(-std::cos(trafficAngle), -std::sin(trafficAngle)),
+                       0.365f);
+            const float shuttlePhase = 0.004f * static_cast<float>(simTime) * 2.f * PI;
+            const float shuttle = 0.5f * (1.f - std::cos(shuttlePhase));
             const auto otterPosition = route.at(route.total * 0.62f + 300.f * shuttle);
-            otter->position.set(otterPosition.x, 0.1f, otterPosition.z - 45.f);
+            floatOnSea(*otter, *ocean, Vector3(otterPosition).add(Vector3(0, 0, -45)),
+                       std::sin(shuttlePhase) >= 0.f ? PI : 0.f, 0.25f);
+            for (std::size_t i = 0; i < buoys.size(); ++i) {
+                const auto& p = buoyPositions[i];
+                buoys[i]->position.set(p.x, ocean->sampleHeight(p.x, p.z) - 0.35f, p.z);
+            }
 
             if (orbitView) {
                 const Vector3 anchor(rig.position().x, rig.position().y + 1.f, rig.position().z);
