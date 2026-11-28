@@ -723,7 +723,7 @@ def test_usv_runs(s: Session):
 
 @case("usv_radar_sonar_web_shot", "a fixed camera and simulation time produce four downloadable files", timeout=180)
 def test_usv_shot(s: Session):
-    s.goto("usv_radar_sonar_web.html?shot=0.25&renderScale=0.35&eye=430,18,635&target=430,0,690")
+    s.goto("usv_radar_sonar_web.html?shot=0.25&audit=1&renderScale=0.35&eye=430,18,635&target=430,0,690")
     raw = s.wait_for("window.__threeppUsvShot?.state === 'ready' ? JSON.stringify(window.__threeppUsvShot) : ''",
                      150, describe="the USV frame, PPI, fan and JSON being available")
     shot = json.loads(raw)
@@ -733,8 +733,8 @@ def test_usv_shot(s: Session):
     s.expect(truth["radar"]["scans_collected"] > 0 and truth["sonar"]["pings"] > 0, f"sensor counts: {truth}")
     names = {"usv.png", "usv_ppi.png", "usv_sonar.png", "usv_truth.json"}
     s.expect(set(shot["files"]) == names, f"capture files: {shot['files']}")
-    s.expect(s.eval("document.querySelectorAll('#usv-downloads a[download]').length") == len(names),
-             "download links were not shown")
+    s.expect(s.eval("document.querySelectorAll('#usv-downloads a[download]').length") == len(names) + 1,
+             "download links for the four capture files and the audit were not shown")
     image_sizes = s.eval(
         "Promise.all(Object.entries(window.__threeppUsvShot.files).filter(([name]) => name.endsWith('.png'))"
         ".map(async ([name, file]) => {"
@@ -743,6 +743,20 @@ def test_usv_shot(s: Session):
         "}))", await_promise=True)
     s.expect({(name, w, h) for name, w, h in image_sizes if w > 0 and h > 0} >=
              {("usv_ppi.png", 420, 420), ("usv_sonar.png", 520, 300)}, f"decoded PNG sizes: {image_sizes}")
+    audit = s.eval("fetch(window.__threeppUsvShot.audit.url).then(r => r.arrayBuffer()).then(data => {"
+                   "  const len = new DataView(data).getUint32(8, true);"
+                   "  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 12, len)));"
+                   "  return {arrays:Object.keys(header.arrays), bytes:data.byteLength};"
+                   "})", await_promise=True)
+    s.expect({"radar_snr", "radar_label", "sonar_level", "sonar_label", "radar_height", "sonar_height", "poses"}
+             <= set(audit["arrays"]), f"missing audit arrays: {audit}")
+    if s.out_dir:
+        s.eval("document.querySelector('#usv-downloads a[download=\"usv_audit.bin\"]').click()")
+        expected = s.out_dir / s.case_name / "usv_audit.bin"
+        until = time.monotonic() + 10
+        while not expected.is_file() and time.monotonic() < until:
+            s.sleep(0.25)
+        s.expect(expected.is_file() and expected.stat().st_size == audit["bytes"], "audit file download failed")
     return f"t={truth['time']}, fixed camera, {len(names)} links, decoded PNG sizes {image_sizes}"
 
 

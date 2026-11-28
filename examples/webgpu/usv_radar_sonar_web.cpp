@@ -25,6 +25,7 @@
 #include "threepp/scenes/FogExp2.hpp"
 #include "threepp/scenes/Scene.hpp"
 #include "threepp/textures/DataTexture.hpp"
+#include "UsvTruthCapture.hpp"
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -134,7 +135,7 @@ namespace {
     EM_JS(void, finishUsvShot, (const std::uint8_t* rgb, int width, int height, double time,
                                 double x, double y, double z, double heading, double trim, double roll,
                                 int radarScans, int sonarPings, double eyeX, double eyeY, double eyeZ,
-                                double targetX, double targetY, double targetZ), {
+                                double targetX, double targetY, double targetZ, int audit), {
         const frame = document.createElement('canvas');
         frame.width = width;
         frame.height = height;
@@ -174,6 +175,16 @@ namespace {
                     link.textContent = name;
                     link.style.color = '#9ecdf5';
                     downloads.append(' ', link, ' ');
+                }
+                if (audit) {
+                    const blob = new Blob([FS.readFile('/usv_audit.bin')], {type:'application/octet-stream'});
+                    const link = document.createElement('a');
+                    link.href = URL.createObjectURL(blob);
+                    link.download = 'usv_audit.bin';
+                    link.textContent = link.download;
+                    link.style.color = '#9ecdf5';
+                    state.audit = {url: link.href, size: blob.size, type: blob.type};
+                    downloads.append(' ', link);
                 }
                 document.body.append(downloads);
                 state.state = 'ready';
@@ -409,6 +420,7 @@ int main() {
         renderer.setClearColor(Color(0x7898ad));
         const float shotTime = static_cast<float>(queryNumber("shot", 0));
         const bool shotMode = std::isfinite(shotTime) && shotTime > 0.f;
+        const bool auditMode = shotMode && queryFlag("audit");
         const double requestedScale = queryNumber("renderScale", -1.0);
         renderer.setRenderScale(requestedScale > 0 ? static_cast<float>(requestedScale) : 0.67f);
         renderer.setAutoRenderScale(!shotMode && requestedScale <= 0, 33.f);
@@ -568,6 +580,9 @@ int main() {
         constexpr std::array buoyOffsets{30.f, 35.f, -40.f};
         std::array<std::shared_ptr<Group>, 4> buoys;
         std::array<Vector3, 4> buoyPositions;
+        std::vector<usvtruth::Target> radarTargets{
+                {ID_OTTERX, "Otter X", otterX.get(), 0.f, 4},
+                {ID_OTTER, "Otter", otter.get(), 0.f, 6}};
         for (std::size_t i = 0; i < buoyDistances.size(); ++i) {
             const auto center = route.at(buoyDistances[i]);
             buoyPositions[i] = inWater(*terrain, Vector3(center).add(Vector3(0, 0, buoyOffsets[i])), center);
@@ -579,12 +594,14 @@ int main() {
             radar->materials.set(ID_BUOY + i, RadarMaterial::RadarReflector());
             sonar->materials.set(ID_BUOY + i, AcousticMaterial::Steel());
             scene->add(buoys[i]);
+            radarTargets.push_back({ID_BUOY + i, "buoy " + std::to_string(i), buoys[i].get(), 0.9f});
         }
 
         const auto wreckPoint = route.at(startDistance + 70.f).add(Vector3(0, 0, 6));
         wreck->position.set(wreckPoint.x, terrain->heightAt(wreckPoint.x, wreckPoint.z) + 0.3f, wreckPoint.z);
         wreck->quaternion.setFromEuler(Euler(100.f * PI / 180.f, 35.f * PI / 180.f, 8.f * PI / 180.f, Euler::YXZ));
         scene->add(wreck);
+        std::vector<usvtruth::Target> sonarTargets{{ID_WRECK, "wreck", wreck.get()}};
 
         auto rockMaterial = MeshStandardMaterial::create();
         rockMaterial->color = Color(0x4a4740);
@@ -600,6 +617,7 @@ int main() {
             rock->rotation.y = sample.yaw;
             renderer.setObjectInstanceId(*rock, ID_ROCK + i);
             sonar->materials.set(ID_ROCK + i, AcousticMaterial::Rock());
+            sonarTargets.push_back({ID_ROCK + i, "rock " + std::to_string(i), rock.get(), sample.radius});
             scene->add(rock);
         }
 
@@ -639,6 +657,8 @@ int main() {
         constexpr float rangesNm[] = {0.25f, 0.5f, 0.75f, 1.f};
         float throttleIntegral = 0;
         double simTime = 0, nextPing = 0;
+        std::vector<usvtruth::PoseSample> sensorPoses;
+        std::array<float, 16> sonarPose{};
         double captureStarted = 0;
         std::optional<float> chaseYaw;
         struct {
@@ -705,6 +725,12 @@ int main() {
         auto updateSensors = [&](bool fireSonar) {
             radar->setSimTime(simTime);
             radar->update(renderer);
+            if (auditMode && (sensorPoses.empty() || sensorPoses.back()[0] < simTime)) {
+                Vector3 p;
+                radar->getWorldPosition(p);
+                sensorPoses.push_back({simTime, p.x, p.y, p.z, otterX->position.x, otterX->position.z,
+                                       otter->position.x, otter->position.z});
+            }
             ppi.style.showLabels = labels;
             ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
                      rangesNm[rangeIndex] * 1852.f);
@@ -725,6 +751,7 @@ int main() {
                 sonar->setSimTime(simTime);
                 sonar->pingBegin(renderer);
                 if (sonar->pingFired()) {
+                    if (auditMode) sonarPose = sonar->matrixWorld->elements;
                     // Keep the 10 Hz phase across uneven frame intervals.
                     // If folding took too long, skip expired deadlines.
                     nextPing += (1 + std::floor(sincePingDeadline / pingPeriod)) * pingPeriod;
@@ -740,11 +767,21 @@ int main() {
                 const auto status = rig.readout();
                 if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && !sonar->pingFired() &&
                     !sonar->folding() && radar->scansCollected() > 0 && radar->pendingSpokes() == 0) {
+                    if (auditMode) {
+                        try {
+                            usvtruth::write("/usv_audit.bin", *terrain, *ocean, *radar, *sonar, sonarFrame, sonarPose,
+                                            sensorPoses, radarTargets, sonarTargets);
+                        } catch (const std::exception& error) {
+                            showUsvError(error.what());
+                            emscripten_cancel_main_loop();
+                            return;
+                        }
+                    }
                     finishUsvShot(capture.rgb.data(), capture.width, capture.height, simTime, rig.position().x,
                                   rig.position().y, rig.position().z, status.headingDeg, status.trimDeg,
                                   status.rollDeg, static_cast<int>(radar->scansCollected()),
                                   sonarFrames, camera.position.x, camera.position.y,
-                                  camera.position.z, viewTarget.x, viewTarget.y, viewTarget.z);
+                                  camera.position.z, viewTarget.x, viewTarget.y, viewTarget.z, auditMode);
                     capture.rgb.clear();
                     emscripten_cancel_main_loop();
                 } else if ((capture.delivered && capture.rgb.empty()) || now - captureStarted > 30000) {

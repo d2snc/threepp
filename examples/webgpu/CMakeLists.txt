@@ -22,3 +22,4 @@ add_custom_target(usv_web_assets
 
 add_webgpu_page(NAME "usv_radar_sonar_web" LINK_IMGUI ASSET_LOADER "${USV_ASSET_LOADER}")
 add_dependencies(usv_radar_sonar_web usv_web_assets)
+target_include_directories(usv_radar_sonar_web PRIVATE "${PROJECT_SOURCE_DIR}/src/external/nlohmann")

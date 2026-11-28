@@ -72,6 +72,13 @@ four download links for the scene image, radar PPI, sonar fan and JSON with the 
 poses and sensor counts. Browser automation can await `window.__threeppUsvShot.state === 'ready'`
 and fetch the Blob URLs listed in `window.__threeppUsvShot.files`.
 
+Add `audit=1` to export `usv_audit.bin` with the measured echoes, sensor poses, target positions and
+height grids. To score that capture with the Python demo's ground-truth checks:
+
+```shell
+python3 scripts/usv_web_truth.py usv_audit.bin --out usv_spatial_truth.json
+```
+
 ## Browsers
 
 Chrome and Edge on the desktop. On Linux, Chrome needs `--enable-unsafe-webgpu
