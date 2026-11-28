@@ -78,6 +78,11 @@ float MarineRadar::antennaBearingDeg() const {
     return static_cast<float>(360.0 * (turns - std::floor(turns)));
 }
 
+std::uint64_t MarineRadar::pendingSpokes() const {
+    const auto pending = slotNow() - nextSpoke_ + 1;
+    return started_ && pending > 0 ? static_cast<std::uint64_t>(pending) : 0u;
+}
+
 unsigned MarineRadar::update(SensorRayTracer& tracer) {
     // The ring and the picture are laid out by the range scale: a new one
     // (an operator's range switch) rebuilds them before anything is folded.

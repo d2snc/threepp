@@ -103,16 +103,19 @@ namespace {
           (double speed, double heading, int autopilot, double fps, double scale,
            int radarScans, int sonarPings, const char* rendererStatus,
            double eyeX, double eyeY, double eyeZ, double targetX, double targetY, double targetZ,
-           int rangeIndex, int rain, int uiWantsMouse), {
+           int rangeIndex, int rain, int uiWantsMouse, double frameMs, double bearing,
+           int pendingSpokes, int sonarFrames), {
         const node = document.getElementById('usv-status');
         if (!node) return;
+        const adapter = UTF8ToString(rendererStatus);
         node.textContent = `MARINER  ${(speed / 0.5144).toFixed(1)} kn  ${heading.toFixed(1).padStart(5)} deg  ${autopilot ? 'AUTOPILOT' : 'MANUAL'}\n` +
-          `WebGPU  ${fps.toFixed(0)} fps  escala ${scale.toFixed(2)}  ${UTF8ToString(rendererStatus)}\n` +
+          `WebGPU  ${fps.toFixed(0)} fps  escala ${scale.toFixed(2)}  ${adapter}\n` +
           `radar ${radarScans} leituras  |  sonar ${sonarPings} pings\n` +
           `W/S throttle  A/D leme  P piloto  N norte  L labels  M multipath  1-4 alcance`;
-        window.__threeppUsv = {speed, heading, autopilot: !!autopilot, fps, scale, radarScans, sonarPings,
+        window.__threeppUsv = {speed, heading, autopilot: !!autopilot, fps, scale, adapter, radarScans, sonarPings,
                                eye: [eyeX, eyeY, eyeZ], target: [targetX, targetY, targetZ],
                                rangeIndex, rain: !!rain, uiWantsMouse: !!uiWantsMouse};
+        window.__threeppUsvMeasurements?.push({time: performance.now(), frameMs, bearing, pendingSpokes, sonarFrames});
     });
 
     EM_JS(void, updateUsvPanel, (int panel, const std::uint8_t* rgba, int width, int height), {
@@ -243,6 +246,47 @@ namespace {
         object.position.set(p.x, 0.25f * (bow + stern + port + starboard) - draft, p.z);
         object.quaternion.setFromEuler(Euler(0.6f * std::atan2(port - starboard, 2.f * side), heading,
                                               0.6f * std::atan2(bow - stern, 2.f * fore), Euler::YXZ));
+    }
+
+    void bakeCoastalClimate(Ocean& ocean, const terrain::GeoScene& terrain, float waveHeight) {
+        constexpr unsigned cells = 1024;
+        constexpr float size = 4096.f, cell = size / cells;
+        constexpr float originX = 430.f - size / 2.f, originZ = 690.f - size / 2.f;
+        const float tiles[]{ocean.params.tileSize0, ocean.params.tileSize1, ocean.params.tileSize2};
+        const float waveNumber[]{2.f * PI / std::sqrt(tiles[0] * tiles[1]),
+                                  2.f * PI / std::sqrt(tiles[1] * tiles[2]), 4.f * PI / tiles[2]};
+        // Approximate band heights from the weather's significant height.
+        // Allocate the depth-limited energy to the finest band first, as
+        // the native shoaling gain does with its measured band heights.
+        constexpr float varianceShare[]{0.65f, 0.30f, 0.05f};
+        std::vector<float> map(static_cast<std::size_t>(cells) * cells * 4u);
+        for (unsigned z = 0; z < cells; ++z) {
+            for (unsigned x = 0; x < cells; ++x) {
+                const float depth = std::max(0.f, terrain.seaLevel() -
+                        terrain.heightAt(originX + (x + 0.5f) * cell, originZ + (z + 0.5f) * cell));
+                auto* bands = &map[(static_cast<std::size_t>(z) * cells + x) * 4u];
+                bands[3] = depth;
+                if (depth >= 60.f) {
+                    bands[0] = bands[1] = bands[2] = 1.f;
+                    continue;
+                }
+                const unsigned edge = std::min({x, z, cells - 1u - x, cells - 1u - z});
+                const float edgeGain = std::min(static_cast<float>(edge) / 32.f, 1.f);
+                float budget = 0.42f * 0.42f * depth * depth;
+                for (int c = 2; c >= 0; --c) {
+                    const float kd = std::clamp(waveNumber[c] * depth, 1e-4f, 10.f);
+                    const float ks = 1.f / std::sqrt(std::tanh(kd) * (1.f + 2.f * kd / std::sinh(2.f * kd)));
+                    const float shoal = std::lerp(std::min(1.f + 0.5f * (ks - 1.f), 1.15f), 1.f,
+                                                  std::clamp((depth - 50.f) / 10.f, 0.f, 1.f));
+                    const float energy = waveHeight * waveHeight * varianceShare[c] * shoal * shoal;
+                    const float allowed = std::min(budget, energy);
+                    budget -= allowed;
+                    const float gain = energy > 1e-12f ? shoal * std::sqrt(allowed / energy) : 1.f;
+                    bands[c] = std::lerp(1.f, gain, edgeGain);
+                }
+            }
+        }
+        ocean.setWaveClimate(std::move(map), cells, cells, originX, originZ, size, size);
     }
 
     Vector3 inWater(const terrain::GeoScene& terrain, const Vector3& from, const Vector3& toward) {
@@ -426,6 +470,7 @@ int main() {
         ocean->setWeather(*weather);
         ocean->params.tileSize0 = 320.f;
         ocean->params.foamAmount = 0.f;
+        bakeCoastalClimate(*ocean, *terrain, static_cast<float>(weather->significantWaveHeight()));
         if (auto* water = ocean->materialAs<MeshPhysicalMaterial>()) {
             water->attenuationColor = Color(0.14f, 0.27f, 0.25f);
             water->attenuationDistance = 3.f;
@@ -586,13 +631,14 @@ int main() {
         SonarFanDisplay fan(520, 300);
         SonarFrame sonarFrame;
         bool haveSonarFrame = false;
+        int sonarFrames = 0;
         bool autopilot = true, northUp = false, labels = false;
         bool multipath = true;
         std::optional<float> uiSteeringCommand;
         int rangeIndex = 2;
         constexpr float rangesNm[] = {0.25f, 0.5f, 0.75f, 1.f};
         float throttleIntegral = 0;
-        double simTime = 0, lastPing = -1;
+        double simTime = 0, nextPing = 0;
         double captureStarted = 0;
         std::optional<float> chaseYaw;
         struct {
@@ -667,29 +713,37 @@ int main() {
             if (sonar->pingFired() && sonar->pingReady(renderer)) sonar->pingCollectAsync(renderer);
             if (sonar->frameReady() && sonar->takeFrame(sonarFrame)) {
                 haveSonarFrame = true;
+                ++sonarFrames;
                 fan.showLabels = labels;
                 fan.draw(sonarFrame, sonar->model.horizontalFov);
                 updateUsvPanel(1, fan.rgba().data(), fan.width(), fan.height());
             }
-            if (fireSonar && !sonar->pingFired() && !sonar->folding() && simTime - lastPing >= 0.1 - 1e-9) {
+            constexpr double pingPeriod = 0.1;
+            const double sincePingDeadline = simTime - nextPing + 1e-9;
+            if (fireSonar && !sonar->pingFired() && !sonar->folding() && sincePingDeadline >= 0) {
                 sonar->model.surfaceMultipath = multipath;
                 sonar->setSimTime(simTime);
                 sonar->pingBegin(renderer);
-                if (sonar->pingFired()) lastPing = simTime;
+                if (sonar->pingFired()) {
+                    // Keep the 10 Hz phase across uneven frame intervals.
+                    // If folding took too long, skip expired deadlines.
+                    nextPing += (1 + std::floor(sincePingDeadline / pingPeriod)) * pingPeriod;
+                }
             }
         };
 
         canvas.animate([&] {
             const double now = emscripten_get_now();
             if (captureStarted > 0) {
+                if (!haveSonarFrame) nextPing = std::min(nextPing, simTime);
                 updateSensors(!haveSonarFrame);
                 const auto status = rig.readout();
                 if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && !sonar->pingFired() &&
-                    !sonar->folding() && radar->scansCollected() > 0) {
+                    !sonar->folding() && radar->scansCollected() > 0 && radar->pendingSpokes() == 0) {
                     finishUsvShot(capture.rgb.data(), capture.width, capture.height, simTime, rig.position().x,
                                   rig.position().y, rig.position().z, status.headingDeg, status.trimDeg,
                                   status.rollDeg, static_cast<int>(radar->scansCollected()),
-                                  static_cast<int>(sonar->pingCount()), camera.position.x, camera.position.y,
+                                  sonarFrames, camera.position.x, camera.position.y,
                                   camera.position.z, viewTarget.x, viewTarget.y, viewTarget.z);
                     capture.rgb.clear();
                     emscripten_cancel_main_loop();
@@ -802,10 +856,11 @@ int main() {
             const auto status = rig.readout();
             updateUsvStatus(status.surgeSpeed, std::fmod(status.headingDeg + 360.f, 360.f), autopilot,
                             frameMs > 0 ? 1000.0 / frameMs : 0, renderer.renderScale(),
-                            static_cast<int>(radar->scansCollected()), static_cast<int>(sonar->pingCount()),
+                            static_cast<int>(radar->scansCollected()), sonarFrames,
                             renderer.statusMessage().c_str(), camera.position.x, camera.position.y, camera.position.z,
                             viewTarget.x, viewTarget.y, viewTarget.z, rangeIndex, rainEnabled,
-                            ImGui::GetIO().WantCaptureMouse);
+                            ImGui::GetIO().WantCaptureMouse, frameMs, radar->antennaBearingDeg(),
+                            static_cast<int>(radar->pendingSpokes()), sonarFrames);
         });
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

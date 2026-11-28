@@ -22,6 +22,7 @@ Chrome's own stderr. The exit status is non-zero if any case failed.
 | `-k <pattern>`               | run the cases whose name contains or glob-matches the pattern            |
 | `--out <dir>`                | keep each case's console log, full verdict, screenshots and downloads    |
 | `--gpu`                      | use the machine's GPU instead of SwiftShader                             |
+| `--headed`                   | open a visible browser window, useful for the desktop GPU path           |
 | `--chrome <path>`            | Chrome or Edge to use (default: the first on PATH)                       |
 | `--chrome-arg <switch>`      | extra Chrome switch, repeatable                                          |
 | `--timeout-scale <factor>`   | multiply every case's time budget, for slow machines                     |
@@ -68,3 +69,12 @@ gets a `Session` with `goto`, `verdict`, `eval`, `wait_for`, `drag`, `key`, `scr
 | `shell_not_isolated`          | served without COOP/COEP, the shell points at `scripts/serve_webgpu.py` |
 | `usv_radar_sonar_web_runs`    | (`--include-slow`) UI mouse capture, orbit, radar range key and 120 s with radar scans and sonar pings increasing |
 | `usv_radar_sonar_web_shot`    | (`--include-slow`) fixed camera and capture time, populated sensor panels and four downloadable files |
+
+To measure the hardware acceptance criteria, run:
+
+```shell
+python3 tests/webgpu/run_browser_tests.py --build build/wasm-webgpu --gpu --headed -k usv_radar_sonar_web_performance
+```
+
+The case rejects software adapters and measures 20 seconds after the sensors warm up. It reports
+FPS, p95 frame time, completed sonar frames per second, antenna RPM and the radar backlog.

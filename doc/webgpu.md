@@ -99,15 +99,17 @@ size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canv
 | `scene.environment`                                               | equirectangular texture, prefiltered on the GPU once per texture version (GGX mip chain, SH irradiance, split-sum table) |
 | `scene.background`                                                | `Color`, or an equirectangular texture with `backgroundBlurriness`, `backgroundIntensity` and `backgroundRotation` |
 | `Fog`, `FogExp2`                                                  | three.js formulas, on meshes and world sprites                        |
-| `DisplacedMesh`, `Ocean`                                         | three Phillips/JONSWAP cascades, Stockham IFFT, bicubic displacement, hull exclusion, persistent producer wake/foam and a four-slot asynchronous height/displacement mirror for `sampleHeight()` |
+| `DisplacedMesh`, `Ocean`                                         | three Phillips/JONSWAP cascades, Stockham IFFT, bicubic displacement, hull exclusion, a wave-climate map, persistent producer wake/foam and a four-slot asynchronous height/displacement mirror for `sampleHeight()` |
 | cascaded shadows, TAA/upscaling, rain and ImGui                   | four sun cascades; dynamic scale 0.35–1.0; temporal resolve and sharpening; rain medium/streaks; overlay callback for Dear ImGui |
 | `readRGBPixels`, `writeFramebuffer`, `captureAsync`               | the tone-mapped output; `readRGBPixels` blocks through ASYNCIFY, `captureAsync` delivers on a later frame |
 
 Not drawn yet: render targets, lines, points, skinned meshes, cube-map environments and per-material
 `envMap` (the scene environment is used), clipping planes and the Vulkan ocean's shore
 refraction/foam extensions. Radar and sonar compare their BVH hit with a procedural intersection
-of the same packed FFT and producer-wake height fields. WebGPU uses a spatial wave equation for
-producer ripples. Their dispersion is not yet matched against the Vulkan spectral solver.
+of the same packed FFT and producer-wake height fields. The USV supplies coastal shoaling and
+depth-limited wave gains baked from the terrain height grid. The renderer and sensors share that
+wave-climate map with the C++ height sampler. WebGPU uses a spatial wave equation for producer
+ripples. Their dispersion is not yet matched against the Vulkan spectral solver.
 
 ## Device loss
 

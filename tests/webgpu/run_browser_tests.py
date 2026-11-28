@@ -35,10 +35,12 @@ import fnmatch
 import functools
 import http.server
 import json
+import math
 import os
 import pathlib
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -220,14 +222,16 @@ class Browser:
     """One Chrome process, one tab, driven over the DevTools pipe."""
 
     def __init__(self, chrome: str, gpu: bool, extra_args: list[str], verbose: bool = False,
-                 features: str = "Vulkan"):
+                 features: str = "Vulkan", headed: bool = False):
         self.profile = tempfile.mkdtemp(prefix="threepp-webgpu-chrome-")
         self.stderr_path = pathlib.Path(self.profile) / "chrome-stderr.txt"
-        args = [chrome, "--headless=new", "--no-sandbox", "--no-first-run", "--no-default-browser-check",
+        args = [chrome, "--no-sandbox", "--no-first-run", "--no-default-browser-check",
                 "--enable-unsafe-webgpu", "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
                 f"--window-size={WINDOW[0]},{WINDOW[1]}", f"--user-data-dir={self.profile}",
                 "--remote-debugging-pipe"]
+        if not headed:
+            args.append("--headless=new")
         if features:
             args.append(f"--enable-features={features}")
         if not gpu:
@@ -742,6 +746,44 @@ def test_usv_shot(s: Session):
     return f"t={truth['time']}, fixed camera, {len(names)} links, decoded PNG sizes {image_sizes}"
 
 
+@case("usv_radar_sonar_web_performance", "1600x900, 30 FPS, p95 < 50 ms, 9 sonar frames/s and a 24 rpm radar",
+      timeout=150, gpu_only=True)
+def test_usv_performance(s: Session):
+    s.goto("usv_radar_sonar_web.html")
+    s.wait_for("window.__threeppUsv?.adapter || window.threeppShell?.message", 90,
+               describe="the WebGPU adapter status")
+    status = s.eval("window.__threeppUsv?.adapter || window.threeppShell?.message")
+    s.expect(status.startswith("WebGPU ready") and not re.search("swiftshader|llvmpipe|software", status, re.I),
+             f"hardware WebGPU is not available for measurement: {status}")
+    s.wait_for("window.__threeppUsv?.radarScans >= 10 && window.__threeppUsv?.sonarPings >= 5", 60,
+               describe="the sensors warming up")
+    s.expect(s.eval("document.getElementById('canvas').width === 1600 && "
+                    "document.getElementById('canvas').height === 900"), "expected a 1600x900 output")
+
+    s.eval("window.__threeppUsvMeasurements = []; true")
+    s.wait_for("window.__threeppUsvMeasurements.at(-1)?.time - window.__threeppUsvMeasurements[0]?.time >= 20000",
+               40, describe="20 seconds of frame and sensor timing")
+    samples = s.eval("window.__threeppUsvMeasurements.splice(0)")
+    s.eval("delete window.__threeppUsvMeasurements")
+    elapsed = (samples[-1]["time"] - samples[0]["time"]) * 0.001
+    fps = (len(samples) - 1) / elapsed
+    intervals = sorted(sample["frameMs"] for sample in samples[1:])
+    p95 = intervals[math.ceil(0.95 * len(intervals)) - 1]
+    sonar_hz = (samples[-1]["sonarFrames"] - samples[0]["sonarFrames"]) / elapsed
+    sweep = sum((b["bearing"] - a["bearing"]) % 360 for a, b in zip(samples, samples[1:]))
+    rpm = sweep / 360 * 60 / elapsed
+    quarter = max(1, len(samples) // 4)
+    backlog_start = statistics.median(sample["pendingSpokes"] for sample in samples[:quarter])
+    backlog_end = statistics.median(sample["pendingSpokes"] for sample in samples[-quarter:])
+    summary = (f"{status}: {fps:.1f} FPS, p95 {p95:.1f} ms, {sonar_hz:.1f} sonar frames/s, "
+               f"{rpm:.1f} rpm, median pending spokes {backlog_start:g} -> {backlog_end:g}")
+    # Allow a small fraction of a revolution for an in-flight radar batch at
+    # either end, while rejecting a backlog that grows across the window.
+    s.expect(fps >= 30 and p95 < 50 and sonar_hz >= 9 and abs(rpm - 24) < 0.5 and
+             backlog_end <= backlog_start + 64, summary)
+    return summary
+
+
 # --------------------------------------------------------------------------
 # Runner
 # --------------------------------------------------------------------------
@@ -751,7 +793,7 @@ def run_case(spec: dict, args, root: pathlib.Path, out_dir: pathlib.Path | None)
     browser = None
     started = time.time()
     try:
-        browser = Browser(args.chrome, args.gpu, args.chrome_arg, args.verbose, args.features)
+        browser = Browser(args.chrome, args.gpu, args.chrome_arg, args.verbose, args.features, args.headed)
         session = Session(browser, server, out_dir, spec["name"])
         result = {}
 
@@ -802,7 +844,7 @@ def run_case(spec: dict, args, root: pathlib.Path, out_dir: pathlib.Path | None)
 
 def run_probe(args, root: pathlib.Path) -> int:
     server = Server(root, isolated=not args.no_isolation)
-    browser = Browser(args.chrome, args.gpu, args.chrome_arg, args.verbose, args.features)
+    browser = Browser(args.chrome, args.gpu, args.chrome_arg, args.verbose, args.features, args.headed)
     try:
         session = Session(browser, server, None, "probe")
         session.goto(args.probe)
@@ -845,6 +887,7 @@ def main() -> int:
     parser.add_argument("--root", help="serve this directory instead of <build>/bin")
     parser.add_argument("--chrome", help="Chrome or Edge executable (default: first found on PATH)")
     parser.add_argument("--gpu", action="store_true", help="use the machine's GPU adapter, not SwiftShader")
+    parser.add_argument("--headed", action="store_true", help="open a visible Chrome/Edge test window on the desktop")
     parser.add_argument("--chrome-arg", action="append", default=[], help="extra Chrome switch (repeatable)")
     parser.add_argument("--features", default="Vulkan",
                         help="value for --enable-features (default Vulkan, which Linux WebGPU needs; '' for none)")
@@ -881,11 +924,15 @@ def main() -> int:
         if args.pattern:
             if args.pattern not in spec["name"] and not fnmatch.fnmatch(spec["name"], args.pattern):
                 continue
+        elif spec["gpu_only"]:
+            continue
         elif spec["name"].startswith("usv_radar_sonar_web_") and not args.include_slow:
             continue
         selected.append(spec)
     if not selected:
         raise SystemExit(f"no case matches {args.pattern!r} (see --list)")
+    if not args.gpu and any(spec["gpu_only"] for spec in selected):
+        raise SystemExit("the USV performance case requires --gpu and a hardware WebGPU adapter")
     out_dir = pathlib.Path(args.out).resolve() if args.out else None
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)

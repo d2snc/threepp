@@ -73,6 +73,8 @@ namespace threepp {
         [[nodiscard]] const MarineRadarSynthesizer& synthesizer() const { return *synth_; }
         // Traces successfully collected since construction.
         [[nodiscard]] std::uint64_t scansCollected() const { return scansCollected_; }
+        // Spokes the antenna has passed but whose complete kernels are pending.
+        [[nodiscard]] std::uint64_t pendingSpokes() const;
 
     private:
         std::unique_ptr<MarineRadarSynthesizer> synth_;
