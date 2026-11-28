@@ -651,7 +651,7 @@ int VulkanRenderer::Impl::scanLidarBegin(const std::vector<LidarBeam>& beams,
         }
 
 bool VulkanRenderer::Impl::scanLidarReady(int handle) const {
-            return lidar_ && lidar_->ready(handle);
+            return handle >= 0 && (!lidar_ || lidar_->resultSlots(handle) == 0 || lidar_->ready(handle));
         }
 
 bool VulkanRenderer::Impl::scanLidarCollect(int handle, std::vector<LidarReturn>& outResults,

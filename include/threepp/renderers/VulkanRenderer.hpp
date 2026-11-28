@@ -1845,8 +1845,8 @@ namespace threepp {
         static constexpr int kNoLidarScan = SensorRayTracer::kNoScan;
         [[nodiscard]] int scanLidarBegin(const std::vector<LidarBeam>& beams,
                                          const LidarParams& params = {}) override;
-        // Whether that dispatch has finished. A fence poll, never a wait;
-        // false for a handle that is not outstanding.
+        // Whether a non-negative scan handle has settled. A fence poll,
+        // never a wait. A reclaimed handle settles without results.
         [[nodiscard]] bool scanLidarReady(int handle) const override;
         // Take delivery, waiting if it somehow has not finished. False when the
         // handle is not outstanding, in which case `results` is left empty.

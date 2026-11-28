@@ -30,6 +30,8 @@ namespace threepp {
         [[nodiscard]] virtual int scanLidarBegin(const std::vector<LidarBeam>& beams,
                                                  const LidarParams& params = {}) = 0;
 
+        // Poll without waiting. A non-negative handle is settled both when
+        // the scan is ready and when it expired. Collect distinguishes them.
         [[nodiscard]] virtual bool scanLidarReady(int handle) const = 0;
 
         virtual bool scanLidarCollect(int handle,
