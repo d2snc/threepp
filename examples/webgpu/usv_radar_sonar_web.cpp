@@ -1,6 +1,8 @@
 #include "threepp/cameras/PerspectiveCamera.hpp"
 #include "threepp/canvas/Canvas.hpp"
+#include "threepp/controls/OrbitControls.hpp"
 #include "threepp/core/Clock.hpp"
+#include "threepp/extras/imgui/ImguiContext.hpp"
 #include "threepp/extras/marine/UsvRig.hpp"
 #include "threepp/extras/marine/VesselWash.hpp"
 #include "threepp/extras/terrain/GeoScene.hpp"
@@ -21,12 +23,14 @@
 #include <emscripten/html5.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -53,6 +57,22 @@ namespace {
         return value !== null && value !== '0' && value !== 'false';
     });
 
+    EM_JS(int, readQueryVector, (const char* key, float* output), {
+        const value = new URLSearchParams(location.search).get(UTF8ToString(key));
+        if (value === null) return 0;
+        const values = value.trim().replace(/[;,]/g, ' ').split(' ').filter(Boolean)
+                            .map(component => Math.fround(Number(component)));
+        if (values.length !== 3 || !values.every(Number.isFinite)) return 0;
+        HEAPF32.set(values, output >>> 2);
+        return 1;
+    });
+
+    std::optional<Vector3> queryVector3(const char* key) {
+        std::array<float, 3> values{};
+        if (!readQueryVector(key, values.data())) return std::nullopt;
+        return Vector3(values[0], values[1], values[2]);
+    }
+
     EM_JS(void, createUsvHud, (), {
         const style = document.createElement('style');
         style.textContent = '#usv-status{position:fixed;left:14px;top:14px;z-index:20;color:#dceaf2;background:rgba(4,17,25,.82);border:1px solid #5e7682;border-radius:5px;padding:10px 12px;font:13px/1.45 monospace;white-space:pre;pointer-events:none}' +
@@ -69,13 +89,18 @@ namespace {
 
     EM_JS(void, updateUsvStatus,
           (double speed, double heading, int autopilot, double fps, double scale,
-           int radarScans, int sonarPings, const char* rendererStatus), {
+           int radarScans, int sonarPings, const char* rendererStatus,
+           double eyeX, double eyeY, double eyeZ, double targetX, double targetY, double targetZ,
+           int rangeIndex, int rain, int uiWantsMouse), {
         const node = document.getElementById('usv-status');
         if (!node) return;
         node.textContent = `MARINER  ${(speed / 0.5144).toFixed(1)} kn  ${heading.toFixed(1).padStart(5)} deg  ${autopilot ? 'AUTOPILOT' : 'MANUAL'}\n` +
           `WebGPU  ${fps.toFixed(0)} fps  escala ${scale.toFixed(2)}  ${UTF8ToString(rendererStatus)}\n` +
           `radar ${radarScans} leituras  |  sonar ${sonarPings} pings\n` +
           `W/S throttle  A/D leme  P piloto  N norte  L labels  M multipath  1-4 alcance`;
+        window.__threeppUsv = {speed, heading, autopilot: !!autopilot, fps, scale, radarScans, sonarPings,
+                               eye: [eyeX, eyeY, eyeZ], target: [targetX, targetY, targetZ],
+                               rangeIndex, rain: !!rain, uiWantsMouse: !!uiWantsMouse};
     });
 
     EM_JS(void, updateUsvPanel, (int panel, const std::uint8_t* rgba, int width, int height), {
@@ -91,20 +116,57 @@ namespace {
         if (node) { node.style.display = 'grid'; node.textContent = UTF8ToString(message); }
     });
 
-    EM_JS(void, finishUsvShot, (const char* screenshot, double time, double x, double y, double z,
-                                double heading, int radarScans, int sonarPings), {
-        const download = (blob, name) => {
-            const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
-            document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-        };
-        const path = UTF8ToString(screenshot);
-        if (FS.analyzePath(path).exists) download(new Blob([FS.readFile(path)], {type:'image/png'}), 'usv.png');
-        for (const [id, name] of [['usv-ppi','usv_ppi.png'], ['usv-fan','usv_sonar.png']]) {
-            const canvas = document.getElementById(id); if (canvas) canvas.toBlob(blob => download(blob, name), 'image/png');
+    EM_JS(void, finishUsvShot, (const std::uint8_t* rgb, int width, int height, double time,
+                                double x, double y, double z, double heading, double trim, double roll,
+                                int radarScans, int sonarPings, double eyeX, double eyeY, double eyeZ,
+                                double targetX, double targetY, double targetZ), {
+        const frame = document.createElement('canvas');
+        frame.width = width;
+        frame.height = height;
+        const context = frame.getContext('2d');
+        const image = context.createImageData(width, height);
+        for (let i = 0, src = rgb; i < image.data.length; i += 4, src += 3) {
+            image.data[i] = HEAPU8[src];
+            image.data[i + 1] = HEAPU8[src + 1];
+            image.data[i + 2] = HEAPU8[src + 2];
+            image.data[i + 3] = 255;
         }
-        const truth = {time, vessel:{position:[x,y,z], heading_deg:heading}, radar:{scans_collected:radarScans},
-                       sonar:{pings:sonarPings}};
-        download(new Blob([JSON.stringify(truth, null, 2)], {type:'application/json'}), 'usv_truth.json');
+        context.putImageData(image, 0, 0);
+        const png = canvas => new Promise((resolve, reject) => {
+            canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG encoding failed')), 'image/png');
+        });
+        const truth = {time, vessel:{position:[x,y,z], heading_deg:heading, trim_deg:trim, roll_deg:roll},
+                       radar:{scans_collected:radarScans}, sonar:{pings:sonarPings},
+                       camera:{eye:[eyeX,eyeY,eyeZ], target:[targetX,targetY,targetZ]}};
+        const state = window.__threeppUsvShot = {state:'encoding', truth};
+        Promise.all([png(frame), png(document.getElementById('usv-ppi')), png(document.getElementById('usv-fan'))])
+            .then(blobs => {
+                blobs.push(new Blob([JSON.stringify(truth, null, 2)], {type:'application/json'}));
+                const names = ['usv.png', 'usv_ppi.png', 'usv_sonar.png', 'usv_truth.json'];
+                const downloads = document.createElement('div');
+                downloads.id = 'usv-downloads';
+                Object.assign(downloads.style, {position:'fixed', left:'14px', bottom:'14px', zIndex:30,
+                                               padding:'10px', background:'#031016', color:'#dceaf2'});
+                downloads.append('Captura pronta ');
+                state.files = {};
+                for (const [index, blob] of blobs.entries()) {
+                    const name = names[index];
+                    const url = URL.createObjectURL(blob);
+                    state.files[name] = {url, size:blob.size, type:blob.type};
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = name;
+                    link.textContent = name;
+                    link.style.color = '#9ecdf5';
+                    downloads.append(' ', link, ' ');
+                }
+                document.body.append(downloads);
+                state.state = 'ready';
+            }).catch(error => {
+                state.state = 'error';
+                state.message = error.message;
+                document.getElementById('usv-status').textContent = error.message;
+            });
     });
 
     float wrap(float value) {
@@ -214,9 +276,11 @@ int main() {
         WebGPURenderer renderer(canvas);
         renderer.toneMapping = ToneMapping::ACESFilmic;
         renderer.setClearColor(Color(0x7898ad));
+        const float shotTime = static_cast<float>(queryNumber("shot", 0));
+        const bool shotMode = std::isfinite(shotTime) && shotTime > 0.f;
         const double requestedScale = queryNumber("renderScale", -1.0);
         renderer.setRenderScale(requestedScale > 0 ? static_cast<float>(requestedScale) : 0.67f);
-        renderer.setAutoRenderScale(requestedScale <= 0, 33.f);
+        renderer.setAutoRenderScale(!shotMode && requestedScale <= 0, 33.f);
         renderer.shadowMap().enabled = true;
 
         auto scene = Scene::create();
@@ -248,7 +312,12 @@ int main() {
         weather->windSpeed = 9.6f;
         weather->windTheta = 0.5f;
         weather->fetch = 8000.f;
-        if (queryFlag("rain")) weather->rain.push_back({{820, 0, 760}, {0, 0, 0}, 300, 1400, 30});
+        bool rainEnabled = queryFlag("rain");
+        auto applyRain = [&] {
+            weather->rain.clear();
+            if (rainEnabled) weather->rain.push_back({{820, 0, 760}, {0, 0, 0}, 300, 1400, 30});
+        };
+        applyRain();
 
         Ocean::Options oceanOptions;
         oceanOptions.size = 4000;
@@ -341,8 +410,20 @@ int main() {
         WebGPURain webgpuRain;
 
         PerspectiveCamera camera(48, canvas.aspect(), 0.2f, 9000);
-        camera.position.set(initial.x - 15, 7.5f, initial.z + 12);
-        camera.lookAt(initial);
+        const auto queryEye = queryVector3("eye");
+        const auto queryTarget = queryVector3("target");
+        const bool orbitView = !shotMode && !queryEye && !queryTarget;
+        camera.position.copy(queryEye.value_or(Vector3(initial.x - 15, 7.5f, initial.z + 12)));
+        Vector3 viewTarget = queryTarget.value_or(Vector3(initial.x, 1.f, initial.z));
+        camera.lookAt(viewTarget);
+        OrbitControls orbit(camera, canvas);
+        orbit.enabled = orbitView;
+        orbit.enableKeys = false;
+        orbit.enablePan = false;
+        orbit.enableDamping = true;
+        orbit.minDistance = 5.f;
+        orbit.maxDistance = 400.f;
+        orbit.target.copy(viewTarget);
         canvas.onWindowResize([&](const WindowSize& size) {
             renderer.setSize(size);
             camera.aspect = size.aspect();
@@ -355,15 +436,68 @@ int main() {
         SonarFrame sonarFrame;
         bool haveSonarFrame = false;
         bool autopilot = true, northUp = false, labels = false;
-        bool multipath = true, shotDone = false;
+        bool multipath = true;
+        std::optional<float> uiSteeringCommand;
         int rangeIndex = 2;
         constexpr float rangesNm[] = {0.25f, 0.5f, 0.75f, 1.f};
-        float throttleIntegral = 0, simTime = 0, lastPing = -1;
-        const float shotTime = static_cast<float>(queryNumber("shot", 0));
+        float throttleIntegral = 0;
+        double simTime = 0, lastPing = -1;
+        double captureStarted = 0;
+        std::optional<float> chaseYaw;
+        struct {
+            std::vector<unsigned char> rgb;
+            int width = 0;
+            int height = 0;
+            bool delivered = false;
+        } capture;
         double frameStarted = emscripten_get_now();
         Clock clock;
 
+        ImguiFunctionalContext ui(canvas, renderer, [&] {
+            ImGui::SetNextWindowPos(ImVec2(14, 132), ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize(ImVec2(328, 360), ImGuiCond_FirstUseEver);
+            ImGui::Begin("USV controls");
+            ImGui::Text("MARINER / WebGPU");
+            ImGui::Separator();
+            ImGui::Checkbox("Autopilot (P)", &autopilot);
+            float throttle = rig.throttle();
+            if (ImGui::SliderFloat("Throttle", &throttle, 0.f, 1.f, "%.2f")) {
+                autopilot = false;
+                rig.setThrottle(throttle);
+            }
+            float steering = rig.steering() * 180.f / PI;
+            const float steeringLimit = rig.steeringLimit() * 180.f / PI;
+            if (ImGui::SliderFloat("Steering", &steering, -steeringLimit, steeringLimit, "%.1f deg")) {
+                autopilot = false;
+                uiSteeringCommand = steering * PI / 180.f;
+                rig.setSteering(*uiSteeringCommand);
+            }
+            ImGui::Separator();
+            ImGui::Checkbox("North-up PPI (N)", &northUp);
+            ImGui::Checkbox("Sensor labels (L)", &labels);
+            ImGui::Checkbox("Sonar multipath (M)", &multipath);
+            ImGui::Combo("Radar range", &rangeIndex, "0.25 NM\0" "0.50 NM\0" "0.75 NM\0" "1.00 NM\0");
+            if (ImGui::Checkbox("Rain", &rainEnabled)) applyRain();
+            ImGui::Separator();
+            bool autoScale = renderer.autoRenderScale();
+            if (ImGui::Checkbox("Dynamic render scale", &autoScale)) renderer.setAutoRenderScale(autoScale, 33.f);
+            float scale = renderer.renderScale();
+            if (ImGui::SliderFloat("Render scale", &scale, 0.35f, 1.f, "%.2f")) {
+                renderer.setAutoRenderScale(false, 33.f);
+                renderer.setRenderScale(scale);
+            }
+            const auto status = rig.readout();
+            ImGui::Text("Speed %.2f kn", status.surgeSpeed / 0.5144f);
+            ImGui::Text("Heading %.1f deg", std::fmod(status.headingDeg + 360.f, 360.f));
+            ImGui::Text("Radar %llu / Sonar %llu",
+                        static_cast<unsigned long long>(radar->scansCollected()),
+                        static_cast<unsigned long long>(sonar->pingCount()));
+            ImGui::TextDisabled("Fullscreen: Shift+F");
+            ImGui::End();
+        });
+
         canvas.onKeyPressed([&](const KeyEvent& event) {
+            if (shotMode || ImGui::GetIO().WantCaptureKeyboard) return;
             if (event.key == Key::P) autopilot = !autopilot;
             else if (event.key == Key::N) northUp = !northUp;
             else if (event.key == Key::L) labels = !labels;
@@ -371,15 +505,61 @@ int main() {
             else if (event.key >= Key::NUM_1 && event.key <= Key::NUM_4) rangeIndex = static_cast<int>(event.key) - static_cast<int>(Key::NUM_1);
         });
 
+        auto updateSensors = [&](bool fireSonar) {
+            radar->setSimTime(simTime);
+            radar->update(renderer);
+            ppi.style.showLabels = labels;
+            ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
+                     rangesNm[rangeIndex] * 1852.f);
+            updateUsvPanel(0, ppi.rgba().data(), ppi.size(), ppi.size());
+
+            if (sonar->pingFired() && sonar->pingReady(renderer)) sonar->pingCollectAsync(renderer);
+            if (sonar->frameReady() && sonar->takeFrame(sonarFrame)) {
+                haveSonarFrame = true;
+                fan.showLabels = labels;
+                fan.draw(sonarFrame, sonar->model.horizontalFov);
+                updateUsvPanel(1, fan.rgba().data(), fan.width(), fan.height());
+            }
+            if (fireSonar && !sonar->pingFired() && !sonar->folding() && simTime - lastPing >= 0.1 - 1e-9) {
+                sonar->model.surfaceMultipath = multipath;
+                sonar->setSimTime(simTime);
+                sonar->pingBegin(renderer);
+                if (sonar->pingFired()) lastPing = simTime;
+            }
+        };
+
         canvas.animate([&] {
-            if (shotDone) return;
             const double now = emscripten_get_now();
-            float dt = shotTime > 0 ? 1.f / 30.f : std::clamp(clock.getDelta(), 1.f / 240.f, 0.05f);
-            simTime += dt;
-            const bool manualInput = canvas.isKeyDown(Key::W) || canvas.isKeyDown(Key::S) ||
-                                     canvas.isKeyDown(Key::A) || canvas.isKeyDown(Key::D);
+            if (captureStarted > 0) {
+                updateSensors(!haveSonarFrame);
+                const auto status = rig.readout();
+                if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && !sonar->pingFired() &&
+                    !sonar->folding() && radar->scansCollected() > 0) {
+                    finishUsvShot(capture.rgb.data(), capture.width, capture.height, simTime, rig.position().x,
+                                  rig.position().y, rig.position().z, status.headingDeg, status.trimDeg,
+                                  status.rollDeg, static_cast<int>(radar->scansCollected()),
+                                  static_cast<int>(sonar->pingCount()), camera.position.x, camera.position.y,
+                                  camera.position.z, viewTarget.x, viewTarget.y, viewTarget.z);
+                    capture.rgb.clear();
+                    emscripten_cancel_main_loop();
+                } else if ((capture.delivered && capture.rgb.empty()) || now - captureStarted > 30000) {
+                    showUsvError("Falha na captura WebGPU: o quadro ou os sensores não ficaram disponíveis.");
+                    emscripten_cancel_main_loop();
+                }
+                return;
+            }
+            const double frameStep = shotMode ? 1.0 / 30.0 : std::clamp(clock.getDelta(), 1.f / 240.f, 0.05f);
+            const double nextTime = shotMode && simTime + frameStep + 1e-9 >= shotTime
+                    ? double(shotTime) : simTime + frameStep;
+            const float dt = static_cast<float>(nextTime - simTime);
+            simTime = nextTime;
+            const bool uiCapturesKeyboard = shotMode || ImGui::GetIO().WantCaptureKeyboard;
+            const bool manualInput = !uiCapturesKeyboard &&
+                                     (canvas.isKeyDown(Key::W) || canvas.isKeyDown(Key::S) ||
+                                      canvas.isKeyDown(Key::A) || canvas.isKeyDown(Key::D));
             if (manualInput) autopilot = false;
             if (autopilot) {
+                uiSteeringCommand.reset();
                 routeDistance = route.nearest(rig.position());
                 const auto target = route.at(routeDistance + 35.f);
                 const auto status = rig.readout();
@@ -390,10 +570,17 @@ int main() {
                 throttleIntegral = std::clamp(throttleIntegral + 0.04f * dt * error, -0.2f, 0.4f);
                 rig.setThrottle(std::clamp(0.18f + throttleIntegral + 0.06f * error, 0.f, 0.7f));
             } else {
-                if (canvas.isKeyDown(Key::W)) rig.setThrottle(rig.throttle() + 0.5f * dt);
-                if (canvas.isKeyDown(Key::S)) rig.setThrottle(rig.throttle() - 0.5f * dt);
-                const float steer = (canvas.isKeyDown(Key::D) ? 1.f : 0.f) - (canvas.isKeyDown(Key::A) ? 1.f : 0.f);
-                rig.setSteering(steer * rig.steeringLimit());
+                if (!uiCapturesKeyboard && canvas.isKeyDown(Key::W)) rig.setThrottle(rig.throttle() + 0.5f * dt);
+                if (!uiCapturesKeyboard && canvas.isKeyDown(Key::S)) rig.setThrottle(rig.throttle() - 0.5f * dt);
+                const float steer = !uiCapturesKeyboard
+                        ? (canvas.isKeyDown(Key::D) ? 1.f : 0.f) - (canvas.isKeyDown(Key::A) ? 1.f : 0.f)
+                        : 0.f;
+                if (steer != 0.f) {
+                    uiSteeringCommand.reset();
+                    rig.setSteering(steer * rig.steeringLimit());
+                } else {
+                    rig.setSteering(uiSteeringCommand.value_or(0.f));
+                }
             }
             rig.advance(dt, std::max(1, static_cast<int>(std::ceil(dt * 240.f))));
             rig.place(*boat);
@@ -416,40 +603,44 @@ int main() {
             const auto otterPosition = route.at(route.total * 0.62f + 300.f * shuttle);
             otter->position.set(otterPosition.x, 0.1f, otterPosition.z - 45.f);
 
-            Vector3 target(rig.position());
-            target.addScaledVector(forward, 14.f);
-            const float chase = std::atan2(forward.x, forward.z) + 205.f * PI / 180.f;
-            camera.position.set(rig.position().x + 19.f * std::sin(chase), 7.5f,
-                                rig.position().z + 19.f * std::cos(chase));
-            camera.lookAt(Vector3(target.x, 0.5f, target.z));
+            if (orbitView) {
+                const Vector3 anchor(rig.position().x, rig.position().y + 1.f, rig.position().z);
+                camera.position.add(Vector3(anchor).sub(orbit.target));
+                orbit.target.copy(anchor);
+                orbit.update();
+                viewTarget.copy(orbit.target);
+            } else {
+                viewTarget.copy(rig.position()).addScaledVector(forward, 14.f);
+                viewTarget.y = 0.5f;
+                if (queryTarget) viewTarget.copy(*queryTarget);
+                const float yaw = std::atan2(forward.x, forward.z);
+                chaseYaw = chaseYaw.value_or(yaw);
+                *chaseYaw += wrap(yaw - *chaseYaw) * (1.f - std::exp(-dt / 1.5f));
+                const float chase = *chaseYaw + 205.f * PI / 180.f;
+                camera.position.copy(queryEye.value_or(Vector3(rig.position().x + 19.f * std::sin(chase), 7.5f,
+                                                                rig.position().z + 19.f * std::cos(chase))));
+                camera.lookAt(viewTarget);
+            }
             terrain->update(camera.position, {rig.position()});
 
             renderer.setSimTime(simTime);
             webgpuRain.update(*weather, simTime, camera.position);
             renderer.setRain(webgpuRain);
+            if (shotMode && simTime >= shotTime) {
+                captureStarted = now;
+                renderer.captureAsync([&capture](std::vector<unsigned char> rgb, int w, int h) {
+                    capture.rgb = std::move(rgb);
+                    capture.width = w;
+                    capture.height = h;
+                    capture.delivered = true;
+                });
+            }
+            if (!shotMode) {
+                ui.render();
+                orbit.enabled = orbitView && !ImGui::GetIO().WantCaptureMouse;
+            }
             renderer.render(*scene, camera);
-            radar->setSimTime(simTime);
-            radar->update(renderer);
-            ppi.style.showLabels = labels;
-            ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
-                     rangesNm[rangeIndex] * 1852.f);
-            updateUsvPanel(0, ppi.rgba().data(), ppi.size(), ppi.size());
-
-            if (sonar->pingFired() && sonar->pingReady(renderer)) sonar->pingCollectAsync(renderer);
-            if (sonar->frameReady()) {
-                haveSonarFrame = sonar->takeFrame(sonarFrame);
-                if (haveSonarFrame) {
-                    fan.showLabels = labels;
-                    fan.draw(sonarFrame, sonar->model.horizontalFov);
-                    updateUsvPanel(1, fan.rgba().data(), fan.width(), fan.height());
-                }
-            }
-            if (!sonar->pingFired() && !sonar->folding() && simTime - lastPing >= 0.1f) {
-                sonar->model.surfaceMultipath = multipath;
-                sonar->setSimTime(simTime);
-                sonar->pingBegin(renderer);
-                lastPing = simTime;
-            }
+            updateSensors(true);
 
             const double frameMs = emscripten_get_now() - frameStarted;
             frameStarted = emscripten_get_now();
@@ -457,16 +648,9 @@ int main() {
             updateUsvStatus(status.surgeSpeed, std::fmod(status.headingDeg + 360.f, 360.f), autopilot,
                             frameMs > 0 ? 1000.0 / frameMs : 0, renderer.renderScale(),
                             static_cast<int>(radar->scansCollected()), static_cast<int>(sonar->pingCount()),
-                            renderer.statusMessage().c_str());
-
-            if (shotTime > 0 && simTime >= shotTime) {
-                renderer.writeFramebuffer("/usv.png");
-                finishUsvShot("/usv.png", simTime, rig.position().x, rig.position().y, rig.position().z,
-                              status.headingDeg, static_cast<int>(radar->scansCollected()),
-                              static_cast<int>(sonar->pingCount()));
-                shotDone = true;
-                emscripten_cancel_main_loop();
-            }
+                            renderer.statusMessage().c_str(), camera.position.x, camera.position.y, camera.position.z,
+                            viewTarget.x, viewTarget.y, viewTarget.z, rangeIndex, rainEnabled,
+                            ImGui::GetIO().WantCaptureMouse);
         });
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

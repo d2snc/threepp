@@ -47,6 +47,25 @@ Before the module starts, the page shell (`examples/webgpu/webgpu_shell.html`) c
 says which one is missing instead of failing later. Errors the renderer raises itself (no device,
 limits) appear in the same overlay. Shift+F or the Fullscreen button switches to fullscreen.
 
+## USV demo
+
+Open `/usv_radar_sonar_web.html` on the same local server. Drag to orbit the vessel and scroll to
+zoom. The ImGui panel controls throttle, steering, autopilot, the PPI, sonar multipath, rain and
+render resolution. Keyboard shortcuts remain available (W/S throttle, A/D steering, P autopilot,
+N north-up, L labels, M multipath, 1–4 radar range).
+
+The URL accepts `rain=1`, `array=1`, `start=<metres along route>`, and `renderScale=<0.35–1.0>`.
+Use `eye=x,y,z` and `target=x,y,z` for a specified view in world coordinates. For example:
+
+```text
+/usv_radar_sonar_web.html?shot=12&eye=430,18,635&target=430,0,690
+```
+
+`shot` advances simulation time at 30 steps per second to the requested time. The page then offers
+four download links for the scene image, radar PPI, sonar fan and JSON with the vessel and camera
+poses and sensor counts. Browser automation can await `window.__threeppUsvShot.state === 'ready'`
+and fetch the Blob URLs listed in `window.__threeppUsvShot.files`.
+
 ## Browsers
 
 Chrome and Edge on the desktop. On Linux, Chrome needs `--enable-unsafe-webgpu
@@ -74,14 +93,15 @@ size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canv
 | `scene.environment`                                               | equirectangular texture, prefiltered on the GPU once per texture version (GGX mip chain, SH irradiance, split-sum table) |
 | `scene.background`                                                | `Color`, or an equirectangular texture with `backgroundBlurriness`, `backgroundIntensity` and `backgroundRotation` |
 | `Fog`, `FogExp2`                                                  | three.js formulas, on meshes and world sprites                        |
-| `DisplacedMesh`, `Ocean`                                         | three Phillips/JONSWAP cascades, Stockham IFFT, bicubic displacement, hull exclusion and a four-slot asynchronous height/displacement mirror for `sampleHeight()` |
+| `DisplacedMesh`, `Ocean`                                         | three Phillips/JONSWAP cascades, Stockham IFFT, bicubic displacement, hull exclusion, persistent producer wake/foam and a four-slot asynchronous height/displacement mirror for `sampleHeight()` |
 | cascaded shadows, TAA/upscaling, rain and ImGui                   | four sun cascades; dynamic scale 0.35–1.0; temporal resolve and sharpening; rain medium/streaks; overlay callback for Dear ImGui |
 | `readRGBPixels`, `writeFramebuffer`, `captureAsync`               | the tone-mapped output; `readRGBPixels` blocks through ASYNCIFY, `captureAsync` delivers on a later frame |
 
 Not drawn yet: render targets, lines, points, skinned meshes, cube-map environments and per-material
-`envMap` (the scene environment is used), clipping planes, wake/ripple fields and the Vulkan ocean's
-shore-refraction/foam extensions. Radar and sonar compare their BVH hit with a procedural intersection
-of the same packed FFT height fields, so the placeholder water mesh never enters the sensor BLAS.
+`envMap` (the scene environment is used), clipping planes and the Vulkan ocean's shore
+refraction/foam extensions. Radar and sonar compare their BVH hit with a procedural intersection
+of the same packed FFT and producer-wake height fields. WebGPU uses a spatial wave equation for
+producer ripples. Their dispersion is not yet matched against the Vulkan spectral solver.
 
 ## Device loss
 

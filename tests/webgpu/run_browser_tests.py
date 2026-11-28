@@ -685,6 +685,22 @@ def test_usv_runs(s: Session):
     s.goto("usv_radar_sonar_web.html?renderScale=0.35")
     status_expr = "(document.getElementById('usv-status')||{}).textContent || ''"
     s.wait_for(f"/radar \\d+/.test({status_expr})", 180, describe="the USV status line")
+    rect = s.canvas_rect()
+    # ImGui is drawn into the 1600x900 canvas before CSS scales it to fit.
+    s.mouse("mouseMoved", rect["x"] + rect["width"] * 80 / 1600,
+            rect["y"] + rect["height"] * 180 / 900, button="none", buttons=0)
+    s.wait_for("window.__threeppUsv?.uiWantsMouse", 30, describe="the USV ImGui panel capturing the mouse")
+    s.mouse("mouseMoved", rect["x"] + rect["width"] * 0.45,
+            rect["y"] + rect["height"] * 0.4, button="none", buttons=0)
+    s.wait_for("window.__threeppUsv?.uiWantsMouse === false", 30, describe="the pointer leaving the panel")
+    s.key("1", "Digit1", 49)
+    s.wait_for("window.__threeppUsv?.rangeIndex === 0", 30, describe="the radar range switching to 0.25 NM")
+    orbit_offset = "window.__threeppUsv.eye.map((v, i) => v - window.__threeppUsv.target[i])"
+    before = s.eval(orbit_offset)
+    s.drag(rect["x"] + rect["width"] * 0.45, rect["y"] + rect["height"] * 0.4,
+           rect["x"] + rect["width"] * 0.56, rect["y"] + rect["height"] * 0.4)
+    s.wait_for(f"{orbit_offset}.some((v, i) => Math.abs(v - {json.dumps(before)}[i]) > 0.5)",
+               30, describe="the camera orbit changing on drag")
     numbers = lambda text: [int(v) for v in re.findall(r"radar (\d+) .*?sonar (\d+) pings", text, re.S)[0]]
     samples = []
     start = time.time()
@@ -699,6 +715,31 @@ def test_usv_runs(s: Session):
     s.expect(samples[-1][1] > samples[0][1], f"radar scans stopped increasing: {samples}")
     s.expect(samples[-1][2] > samples[0][2], f"sonar pings stopped increasing: {samples}")
     return "t, radar, sonar, heap: " + "; ".join(str(v) for v in samples)
+
+
+@case("usv_radar_sonar_web_shot", "a fixed camera and simulation time produce four downloadable files", timeout=180)
+def test_usv_shot(s: Session):
+    s.goto("usv_radar_sonar_web.html?shot=0.25&renderScale=0.35&eye=430,18,635&target=430,0,690")
+    raw = s.wait_for("window.__threeppUsvShot?.state === 'ready' ? JSON.stringify(window.__threeppUsvShot) : ''",
+                     150, describe="the USV frame, PPI, fan and JSON being available")
+    shot = json.loads(raw)
+    truth = shot["truth"]
+    s.expect(truth["time"] == 0.25, f"capture overshot the requested time: {truth['time']}")
+    s.expect(truth["camera"] == {"eye": [430, 18, 635], "target": [430, 0, 690]}, f"camera pose: {truth['camera']}")
+    s.expect(truth["radar"]["scans_collected"] > 0 and truth["sonar"]["pings"] > 0, f"sensor counts: {truth}")
+    names = {"usv.png", "usv_ppi.png", "usv_sonar.png", "usv_truth.json"}
+    s.expect(set(shot["files"]) == names, f"capture files: {shot['files']}")
+    s.expect(s.eval("document.querySelectorAll('#usv-downloads a[download]').length") == len(names),
+             "download links were not shown")
+    image_sizes = s.eval(
+        "Promise.all(Object.entries(window.__threeppUsvShot.files).filter(([name]) => name.endsWith('.png'))"
+        ".map(async ([name, file]) => {"
+        "  const image = await createImageBitmap(await (await fetch(file.url)).blob());"
+        "  return [name, image.width, image.height];"
+        "}))", await_promise=True)
+    s.expect({(name, w, h) for name, w, h in image_sizes if w > 0 and h > 0} >=
+             {("usv_ppi.png", 420, 420), ("usv_sonar.png", 520, 300)}, f"decoded PNG sizes: {image_sizes}")
+    return f"t={truth['time']}, fixed camera, {len(names)} links, decoded PNG sizes {image_sizes}"
 
 
 # --------------------------------------------------------------------------
@@ -813,7 +854,7 @@ def main() -> int:
     parser.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every case budget")
     parser.add_argument("--verbose", action="store_true", help="print each case's console")
     parser.add_argument("--include-slow", action="store_true",
-                        help="also run usv_radar_sonar_web_runs (two minutes of the full USV scene)")
+                        help="also run the full USV scene tests (requires the local asset pack)")
     probe = parser.add_argument_group("ad-hoc probe")
     probe.add_argument("--probe", metavar="PAGE", help="load PAGE (with query), wait, print logs; no verdict")
     probe.add_argument("--wait", type=float, default=15.0, help="probe: seconds to wait")
@@ -840,7 +881,7 @@ def main() -> int:
         if args.pattern:
             if args.pattern not in spec["name"] and not fnmatch.fnmatch(spec["name"], args.pattern):
                 continue
-        elif spec["name"] == "usv_radar_sonar_web_runs" and not args.include_slow:
+        elif spec["name"].startswith("usv_radar_sonar_web_") and not args.include_slow:
             continue
         selected.append(spec)
     if not selected:

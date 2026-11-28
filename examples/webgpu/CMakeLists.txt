@@ -29,5 +29,5 @@ add_custom_command(
         VERBATIM)
 add_custom_target(usv_web_assets DEPENDS "${USV_ASSET_STAMP}")
 
-add_webgpu_page(NAME "usv_radar_sonar_web" PRELOAD "${USV_ASSET_DIR}@/assets")
+add_webgpu_page(NAME "usv_radar_sonar_web" LINK_IMGUI PRELOAD "${USV_ASSET_DIR}@/assets")
 add_dependencies(usv_radar_sonar_web usv_web_assets)

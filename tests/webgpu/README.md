@@ -25,7 +25,7 @@ Chrome's own stderr. The exit status is non-zero if any case failed.
 | `--chrome <path>`            | Chrome or Edge to use (default: the first on PATH)                       |
 | `--chrome-arg <switch>`      | extra Chrome switch, repeatable                                          |
 | `--timeout-scale <factor>`   | multiply every case's time budget, for slow machines                     |
-| `--include-slow`             | also run `usv_radar_sonar_web_runs`, two minutes of the full USV scene   |
+| `--include-slow`             | also run the full USV scene cases (requires the local asset pack)        |
 | `--verbose`                  | print each case's console                                                |
 | `--probe <page> [--wait s] [--eval js] [--poll js] [--screenshot png]` | load a page without a verdict and print what it logged |
 
@@ -66,4 +66,5 @@ gets a `Session` with `goto`, `verdict`, `eval`, `wait_for`, `drag`, `key`, `scr
 | `shell_no_webgpu`             | without `navigator.gpu` the shell says "WebGPU unavailable" and does not start the module |
 | `renderer_error_overlay`      | an adapter failure inside `WebGPURenderer` appears in the shell's overlay |
 | `shell_not_isolated`          | served without COOP/COEP, the shell points at `scripts/serve_webgpu.py` |
-| `usv_radar_sonar_web_runs`    | (`--include-slow`) the USV page runs 120 s with radar scans and sonar pings increasing |
+| `usv_radar_sonar_web_runs`    | (`--include-slow`) UI mouse capture, orbit, radar range key and 120 s with radar scans and sonar pings increasing |
+| `usv_radar_sonar_web_shot`    | (`--include-slow`) fixed camera and capture time, populated sensor panels and four downloadable files |
