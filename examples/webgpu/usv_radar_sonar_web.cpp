@@ -29,6 +29,7 @@
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#include <stb_image_write.h>
 
 #include <algorithm>
 #include <array>
@@ -129,7 +130,7 @@ namespace {
     EM_JS(void, updateUsvPanel, (int panel, const std::uint8_t* rgba, int width, int height), {
         const canvas = document.getElementById(panel === 0 ? 'usv-ppi' : 'usv-fan');
         if (!canvas || !rgba || width <= 0 || height <= 0) return;
-        const context = canvas.getContext('2d');
+        const context = canvas.getContext('2d', {willReadFrequently:true});
         if (!canvas.usvPixels || canvas.width !== width || canvas.height !== height) {
             canvas.width = width;
             canvas.height = height;
@@ -144,67 +145,53 @@ namespace {
         if (node) { node.style.display = 'grid'; node.textContent = UTF8ToString(message); }
     });
 
-    EM_JS(void, finishUsvShot, (const std::uint8_t* rgb, int width, int height, double time,
+    EM_JS(void, finishUsvShot, (double time,
                                 double x, double y, double z, double heading, double trim, double roll,
                                 int radarScans, int sonarPings, double eyeX, double eyeY, double eyeZ,
                                 double targetX, double targetY, double targetZ, int audit), {
-        const frame = document.createElement('canvas');
-        frame.width = width;
-        frame.height = height;
-        const context = frame.getContext('2d');
-        const image = context.createImageData(width, height);
-        for (let i = 0, src = rgb; i < image.data.length; i += 4, src += 3) {
-            image.data[i] = HEAPU8[src];
-            image.data[i + 1] = HEAPU8[src + 1];
-            image.data[i + 2] = HEAPU8[src + 2];
-            image.data[i + 3] = 255;
-        }
-        context.putImageData(image, 0, 0);
-        const png = canvas => new Promise((resolve, reject) => {
-            canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG encoding failed')), 'image/png');
-        });
         const truth = {time, vessel:{position:[x,y,z], heading_deg:heading, trim_deg:trim, roll_deg:roll},
                        radar:{scans_collected:radarScans}, sonar:{pings:sonarPings},
                        camera:{eye:[eyeX,eyeY,eyeZ], target:[targetX,targetY,targetZ]}};
         const state = window.__threeppUsvShot = {state:'encoding', truth};
-        Promise.all([png(frame), png(document.getElementById('usv-ppi')), png(document.getElementById('usv-fan'))])
-            .then(blobs => {
-                blobs.push(new Blob([JSON.stringify(truth, null, 2)], {type:'application/json'}));
-                const names = ['usv.png', 'usv_ppi.png', 'usv_sonar.png', 'usv_truth.json'];
-                const downloads = document.createElement('div');
-                downloads.id = 'usv-downloads';
-                Object.assign(downloads.style, {position:'fixed', left:'14px', bottom:'14px', zIndex:30,
-                                               padding:'10px', background:'#031016', color:'#dceaf2'});
-                downloads.append('Captura pronta ');
-                state.files = {};
-                for (const [index, blob] of blobs.entries()) {
-                    const name = names[index];
-                    const url = URL.createObjectURL(blob);
-                    state.files[name] = {url, size:blob.size, type:blob.type};
-                    const link = document.createElement('a');
-                    link.href = url;
-                    link.download = name;
-                    link.textContent = name;
-                    link.style.color = '#9ecdf5';
-                    downloads.append(' ', link, ' ');
-                }
-                if (audit) {
-                    const blob = new Blob([FS.readFile('/usv_audit.bin')], {type:'application/octet-stream'});
-                    const link = document.createElement('a');
-                    link.href = URL.createObjectURL(blob);
-                    link.download = 'usv_audit.bin';
-                    link.textContent = link.download;
-                    link.style.color = '#9ecdf5';
-                    state.audit = {url: link.href, size: blob.size, type: blob.type};
-                    downloads.append(' ', link);
-                }
-                document.body.append(downloads);
-                state.state = 'ready';
-            }).catch(error => {
-                state.state = 'error';
-                state.message = error.message;
-                document.getElementById('usv-status').textContent = error.message;
-            });
+        try {
+            const names = ['usv.png', 'usv_ppi.png', 'usv_sonar.png'];
+            const blobs = names.map(name => new Blob([FS.readFile('/' + name)], {type:'image/png'}));
+            names.push('usv_truth.json');
+            blobs.push(new Blob([JSON.stringify(truth, null, 2)], {type:'application/json'}));
+            const downloads = document.createElement('div');
+            downloads.id = 'usv-downloads';
+            Object.assign(downloads.style, {position:'fixed', left:'14px', bottom:'14px', zIndex:30,
+                                           padding:'10px', background:'#031016', color:'#dceaf2'});
+            downloads.append('Captura pronta ');
+            state.files = {};
+            for (const [index, blob] of blobs.entries()) {
+                const name = names[index];
+                const url = URL.createObjectURL(blob);
+                state.files[name] = {url, size:blob.size, type:blob.type};
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = name;
+                link.textContent = name;
+                link.style.color = '#9ecdf5';
+                downloads.append(' ', link, ' ');
+            }
+            if (audit) {
+                const blob = new Blob([FS.readFile('/usv_audit.bin')], {type:'application/octet-stream'});
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = 'usv_audit.bin';
+                link.textContent = link.download;
+                link.style.color = '#9ecdf5';
+                state.audit = {url: link.href, size: blob.size, type: blob.type};
+                downloads.append(' ', link);
+            }
+            document.body.append(downloads);
+            state.state = 'ready';
+        } catch (error) {
+            state.state = 'error';
+            state.message = error.message;
+            document.getElementById('usv-status').textContent = error.message;
+        }
     });
 
     float wrap(float value) {
@@ -826,6 +813,13 @@ int main() {
                 if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && sonarFrame.time == simTime && !sonar->pingFired() &&
                     !sonar->folding() && radar->scansCollected() > 0 && radar->pendingSpokes() == 0) {
                     drawPpi();
+                    if (!stbi_write_png("/usv.png", capture.width, capture.height, 3, capture.rgb.data(), capture.width * 3) ||
+                        !stbi_write_png("/usv_ppi.png", ppi.size(), ppi.size(), 4, ppi.rgba().data(), ppi.size() * 4) ||
+                        !stbi_write_png("/usv_sonar.png", fan.width(), fan.height(), 4, fan.rgba().data(), fan.width() * 4)) {
+                        showUsvError("Falha ao codificar as imagens da captura.");
+                        emscripten_cancel_main_loop();
+                        return;
+                    }
                     if (auditMode) {
                         try {
                             usvtruth::write("/usv_audit.bin", *terrain, *ocean, *radar, *sonar, sonarFrame, sonarPose,
@@ -836,7 +830,7 @@ int main() {
                             return;
                         }
                     }
-                    finishUsvShot(capture.rgb.data(), capture.width, capture.height, simTime, rig.position().x,
+                    finishUsvShot(simTime, rig.position().x,
                                   rig.position().y, rig.position().z, status.headingDeg, status.trimDeg,
                                   status.rollDeg, static_cast<int>(radar->scansCollected()),
                                   sonarFrames, camera.position.x, camera.position.y,

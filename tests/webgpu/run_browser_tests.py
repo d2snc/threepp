@@ -771,6 +771,13 @@ def test_usv_shot(s: Session, seconds=0.25):
             while (not file.is_file() or file.stat().st_size != size) and time.monotonic() < until:
                 s.sleep(0.25)
             s.expect(file.is_file() and file.stat().st_size == size, f"{name} download failed")
+            if name.endswith(".png"):
+                image = decode_png(file.read_bytes())
+                colours = {image.pixel(x, y)
+                           for y in range(0, image.height, max(1, image.height // 48))
+                           for x in range(0, image.width, max(1, image.width // 64))}
+                s.expect(len(colours) > 20 and any(max(c) > 35 for c in colours),
+                         f"{name} looks blank ({len(colours)} colours)")
     return (f"t={truth['time']}, {truth['radar']['scans_collected']} radar scans, {truth['sonar']['pings']} sonar pings, "
             f"fixed camera, decoded PNG sizes {image_sizes}")
 
