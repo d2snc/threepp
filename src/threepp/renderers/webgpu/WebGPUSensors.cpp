@@ -74,7 +74,6 @@ namespace threepp::webgpu {
         tlas_.reset();
         tlasMeshes_.clear();
         tlasNodeCount_ = 0;
-        instanceRefCount_ = 0;
         instanceCount_ = 0;
         sceneReady_ = false;
         ocean_ = nullptr;
@@ -90,6 +89,7 @@ namespace threepp::webgpu {
             slot.gpu = false;
             slot.resultCount = 0;
             slot.bindGroup = nullptr;
+            slot.bindings.fill(nullptr);
             slot.rayBuffer = nullptr;
             slot.outputBuffer = nullptr;
             slot.readbackBuffer = nullptr;
@@ -148,23 +148,24 @@ namespace threepp::webgpu {
             return false;
         }
 
-        const std::size_t elementCount = index ? static_cast<std::size_t>(index->count()) :
-                                                 static_cast<std::size_t>(position->count());
+        const std::uint32_t vertexCount = position->count();
+        const std::size_t elementCount = index ? index->count() : vertexCount;
+        const auto* indices = index ? static_cast<const unsigned*>(index->data()) : nullptr;
+        const auto* positions = position->type() == AttributeType::Float
+                ? static_cast<const float*>(position->data()) : nullptr;
+        const auto stride = position->itemSize();
         std::vector<sensor::SourceTriangle> triangles;
         triangles.reserve(elementCount / 3u);
         auto vertex = [&](std::uint32_t i) {
-            const auto p = static_cast<std::size_t>(i) * position->itemSize();
+            const auto p = static_cast<std::size_t>(i) * stride;
+            if (positions) return Vector3(positions[p], positions[p + 1u], positions[p + 2u]);
             return Vector3(component(*position, p), component(*position, p + 1u), component(*position, p + 2u));
         };
         for (std::size_t i = 0; i + 2u < elementCount; i += 3u) {
-            const auto ia = index ? static_cast<std::uint32_t>(component(*index, i)) : static_cast<std::uint32_t>(i);
-            const auto ib = index ? static_cast<std::uint32_t>(component(*index, i + 1u)) :
-                                    static_cast<std::uint32_t>(i + 1u);
-            const auto ic = index ? static_cast<std::uint32_t>(component(*index, i + 2u)) :
-                                    static_cast<std::uint32_t>(i + 2u);
-            if (ia >= static_cast<std::uint32_t>(position->count()) ||
-                ib >= static_cast<std::uint32_t>(position->count()) ||
-                ic >= static_cast<std::uint32_t>(position->count())) {
+            const auto ia = indices ? indices[i] : static_cast<std::uint32_t>(i);
+            const auto ib = indices ? indices[i + 1u] : static_cast<std::uint32_t>(i + 1u);
+            const auto ic = indices ? indices[i + 2u] : static_cast<std::uint32_t>(i + 2u);
+            if (ia >= vertexCount || ib >= vertexCount || ic >= vertexCount) {
                 continue;
             }
             sensor::SourceTriangle triangle;
@@ -341,7 +342,7 @@ namespace threepp::webgpu {
             }
         }
         if (instancesCpu.empty()) {
-            tlasNodeCount_ = instanceRefCount_ = instanceCount_ = 0;
+            tlasNodeCount_ = instanceCount_ = 0;
             sceneReady_ = ocean_ != nullptr;
             return;
         }
@@ -358,7 +359,6 @@ namespace threepp::webgpu {
         writeOrGrow(instanceBuffer_, instancesCpu.data(), instancesCpu.size() * sizeof(GpuInstance),
                     "threepp sensor instances");
         tlasNodeCount_ = static_cast<std::uint32_t>(tlas_->nodes().size());
-        instanceRefCount_ = static_cast<std::uint32_t>(tlas_->instanceIndices().size());
         instanceCount_ = static_cast<std::uint32_t>(instancesCpu.size());
         sceneReady_ = true;
     }
@@ -389,14 +389,14 @@ namespace threepp::webgpu {
             return static_cast<int>((slot.generation << 2u) | slotIndex);
         }
 
-        std::vector<GpuRay> raysCpu(slot.resultCount);
+        raysCpu_.resize(slot.resultCount);
         std::uint32_t outIndex = 0;
         for (const auto& beam: beams) {
             Vector3 direction(beam.direction);
             if (direction.lengthSq() > 1e-20f) direction.normalize();
             for (std::uint32_t sample = 0; sample < samples; ++sample) {
                 for (std::uint32_t returnIndex = 0; returnIndex < returns; ++returnIndex) {
-                    auto& ray = raysCpu[outIndex++];
+                    auto& ray = raysCpu_[outIndex++];
                     ray.ox = beam.origin.x;
                     ray.oy = beam.origin.y;
                     ray.oz = beam.origin.z;
@@ -409,17 +409,25 @@ namespace threepp::webgpu {
             }
         }
         const auto outputBytes = static_cast<std::size_t>(slot.resultCount) * sizeof(GpuHit);
-        slot.rayBuffer = uploadBuffer(raysCpu.data(), raysCpu.size() * sizeof(GpuRay), wgpu::BufferUsage::Storage,
-                                      "threepp sensor rays");
-        slot.outputBuffer = uploadBuffer(nullptr, outputBytes, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc,
-                                         "threepp sensor hits");
-        wgpu::BufferDescriptor readback{};
-        readback.label = "threepp sensor readback";
-        readback.size = outputBytes;
-        readback.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
-        slot.readbackBuffer = context_->device.CreateBuffer(&readback);
+        const auto rayBytes = raysCpu_.size() * sizeof(GpuRay);
+        if (!slot.rayBuffer || slot.rayBuffer.GetSize() < rayBytes) {
+            slot.rayBuffer = uploadBuffer(nullptr, rayBytes, wgpu::BufferUsage::Storage, "threepp sensor rays");
+        }
+        context_->queue.WriteBuffer(slot.rayBuffer, 0, raysCpu_.data(), rayBytes);
+        if (!slot.outputBuffer || slot.outputBuffer.GetSize() < outputBytes) {
+            slot.outputBuffer = uploadBuffer(nullptr, outputBytes,
+                                             wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc, "threepp sensor hits");
+            wgpu::BufferDescriptor readback{};
+            readback.label = "threepp sensor readback";
+            readback.size = outputBytes;
+            readback.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
+            slot.readbackBuffer = context_->device.CreateBuffer(&readback);
+        }
         const std::array<std::uint32_t, 4> info{slot.resultCount, tlasNodeCount_, 0, 0};
-        slot.infoBuffer = uploadBuffer(info.data(), sizeof(info), wgpu::BufferUsage::Uniform, "threepp sensor scan info");
+        if (!slot.infoBuffer) {
+            slot.infoBuffer = uploadBuffer(nullptr, sizeof(info), wgpu::BufferUsage::Uniform, "threepp sensor scan info");
+        }
+        context_->queue.WriteBuffer(slot.infoBuffer, 0, info.data(), sizeof(info));
 
         // A sea-only scene binds empty geometry and has zero TLAS nodes.
         GpuOcean oceanInfo;
@@ -445,7 +453,6 @@ namespace threepp::webgpu {
         }
         context_->queue.WriteBuffer(oceanInfoBuffer_, 0, &oceanInfo, sizeof(oceanInfo));
 
-        std::array<wgpu::BindGroupEntry, 11> entries{};
         const bool hasInstances = tlasNodeCount_ > 0;
         const std::array<wgpu::Buffer, 10> buffers{
                 hasInstances ? tlasNodeBuffer_ : emptySceneBuffer_,
@@ -454,30 +461,26 @@ namespace threepp::webgpu {
                 hasInstances ? nodes_.buffer : emptySceneBuffer_,
                 hasInstances ? triangles_.buffer : emptySceneBuffer_,
                 slot.rayBuffer, slot.outputBuffer, slot.infoBuffer, oceanInfoBuffer_, oceanHeights};
-        const std::array<std::uint64_t, 10> sizes{
-                std::max(1u, tlasNodeCount_) * kRecordBytes,
-                std::max<std::uint64_t>(16u, alignTo(instanceRefCount_ * sizeof(std::uint32_t), 4u)),
-                std::max(1u, instanceCount_) * sizeof(GpuInstance),
-                buffers[3].GetSize(),
-                buffers[4].GetSize(),
-                slot.rayBuffer.GetSize(),
-                slot.outputBuffer.GetSize(),
-                sizeof(info),
-                sizeof(oceanInfo),
-                oceanHeights.GetSize()};
-        for (std::uint32_t i = 0; i < buffers.size(); ++i) {
-            entries[i].binding = i;
-            entries[i].buffer = buffers[i];
-            entries[i].size = sizes[i];
+        std::array<const void*, 11> bindings{};
+        for (std::size_t i = 0; i < buffers.size(); ++i) bindings[i] = buffers[i].Get();
+        bindings.back() = oceanClimate.Get();
+        if (!slot.bindGroup || slot.bindings != bindings) {
+            std::array<wgpu::BindGroupEntry, 11> entries{};
+            for (std::uint32_t i = 0; i < buffers.size(); ++i) {
+                entries[i].binding = i;
+                entries[i].buffer = buffers[i];
+                entries[i].size = std::min<std::uint64_t>(buffers[i].GetSize(), context_->limits.maxStorageBufferBindingSize);
+            }
+            entries.back().binding = 10;
+            entries.back().textureView = oceanClimate;
+            wgpu::BindGroupDescriptor group{};
+            group.label = "threepp sensor scan bind group";
+            group.layout = pipelines_->sensor().GetBindGroupLayout(0);
+            group.entryCount = entries.size();
+            group.entries = entries.data();
+            slot.bindGroup = context_->device.CreateBindGroup(&group);
+            slot.bindings = bindings;
         }
-        entries[10].binding = 10;
-        entries[10].textureView = oceanClimate;
-        wgpu::BindGroupDescriptor group{};
-        group.label = "threepp sensor scan bind group";
-        group.layout = pipelines_->sensor().GetBindGroupLayout(0);
-        group.entryCount = entries.size();
-        group.entries = entries.data();
-        slot.bindGroup = context_->device.CreateBindGroup(&group);
 
         wgpu::CommandEncoderDescriptor encoderDescriptor{};
         encoderDescriptor.label = "threepp sensor scan";
@@ -523,11 +526,11 @@ namespace threepp::webgpu {
         if (!scanReady(handle)) return false;
         auto& slot = slots_[static_cast<std::uint32_t>(handle) & 3u];
         if (!slot.occupied || slot.generation != (static_cast<std::uint32_t>(handle) >> 2u)) return false;
-        results.assign(slot.resultCount, miss());
         if (slot.gpu && slot.resultCount) {
             const auto bytes = static_cast<std::size_t>(slot.resultCount) * sizeof(GpuHit);
             const auto* hits = static_cast<const GpuHit*>(slot.readbackBuffer.GetConstMappedRange(0, bytes));
             if (hits) {
+                results.resize(slot.resultCount);
                 for (std::uint32_t i = 0; i < slot.resultCount; ++i) {
                     const auto& hit = hits[i];
                     auto& result = results[i];
@@ -539,15 +542,14 @@ namespace threepp::webgpu {
                     result.returnNo = hit.returnNo;
                     result.returnKind = hit.returnKind;
                 }
+            } else {
+                results.assign(slot.resultCount, miss());
             }
             slot.readbackBuffer.Unmap();
+        } else {
+            results.assign(slot.resultCount, miss());
         }
         if (cleanResults) *cleanResults = results;
-        slot.bindGroup = nullptr;
-        slot.rayBuffer = nullptr;
-        slot.outputBuffer = nullptr;
-        slot.readbackBuffer = nullptr;
-        slot.infoBuffer = nullptr;
         slot.resultCount = 0;
         slot.gpu = false;
         slot.ready.store(false, std::memory_order_release);

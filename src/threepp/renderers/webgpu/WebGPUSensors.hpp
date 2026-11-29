@@ -145,6 +145,7 @@ namespace threepp::webgpu {
             wgpu::Buffer readbackBuffer;
             wgpu::Buffer infoBuffer;
             wgpu::BindGroup bindGroup;
+            std::array<const void*, 11> bindings{};
 
             ScanSlot() = default;
             ScanSlot(const ScanSlot&) = delete;
@@ -164,7 +165,6 @@ namespace threepp::webgpu {
         std::optional<sensor::SensorTlas> tlas_;
         std::vector<std::pair<unsigned, std::size_t>> tlasMeshes_;
         std::uint32_t tlasNodeCount_ = 0;
-        std::uint32_t instanceRefCount_ = 0;
         std::uint32_t instanceCount_ = 0;
         bool sceneReady_ = false;
         DisplacedMesh* ocean_ = nullptr;
@@ -174,6 +174,7 @@ namespace threepp::webgpu {
         std::unordered_map<unsigned, std::uint32_t> instanceIds_;// keyed by Object3D::id
         std::array<ScanSlot, 4> slots_{};
         std::uint32_t nextScan_ = 0;
+        std::vector<GpuRay> raysCpu_;
         // Map callbacks hold a weak copy: a readback that settles after this
         // object is gone finds the token expired and touches nothing.
         std::shared_ptr<int> alive_ = std::make_shared<int>(0);
