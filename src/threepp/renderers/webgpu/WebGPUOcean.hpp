@@ -30,6 +30,9 @@ namespace threepp::webgpu {
             std::array<std::uint32_t, 4> wake{};  // resolution, layers, live mask, vec2 offset
             std::array<std::array<float, 4>, 8> wakePatches{};// origin x/z, size, texel
             std::array<float, 4> climate{};// origin x/z, size x/z (0 = inactive)
+            std::array<std::uint32_t, 4> boundsOffsets{};// first pyramid level of each cascade and the wake
+            std::array<float, 4> minGain{1.f, 1.f, 1.f, 0.f};
+            std::array<float, 4> maxGain{1.f, 1.f, 1.f, 0.f};
             wgpu::TextureView climateView;
         };
 
@@ -91,6 +94,7 @@ namespace threepp::webgpu {
         wgpu::ComputePipeline packPipeline_;
         wgpu::ComputePipeline wakePipeline_;
         wgpu::ComputePipeline sensorWakePipeline_;
+        wgpu::ComputePipeline sensorBoundsPipeline_;
         wgpu::ComputePipeline displacePipeline_;
 
         void createPipelines();

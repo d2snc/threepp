@@ -272,6 +272,14 @@ namespace threepp::webgpu {
         std::array<std::uint64_t, 6> readbackOffsets{};
         std::uint64_t readbackBytes = 0;
         SensorData sensor;
+        struct BoundsLevel {
+            std::uint32_t inputSize;
+            std::uint32_t layers;
+            std::uint32_t outputOffset;
+            std::uint32_t inputOffset;
+            wgpu::BindGroup group;
+        };
+        std::vector<BoundsLevel> sensorBounds;
         std::uint64_t climateVersion = ~0ull;
         std::uint64_t lastUsed = 0;
         std::size_t nextReadback = 0;
@@ -314,6 +322,7 @@ namespace threepp::webgpu {
         packPipeline_ = nullptr;
         wakePipeline_ = nullptr;
         sensorWakePipeline_ = nullptr;
+        sensorBoundsPipeline_ = nullptr;
         displacePipeline_ = nullptr;
         context_ = nullptr;
         readbacksCompleted_ = 0;
@@ -381,6 +390,8 @@ namespace threepp::webgpu {
                                 wakePipelineLayout_);
         sensorWakePipeline_ = compute(*context_, "threepp ocean sensor wake packing", sensorWakeModule_, "pack",
                                       sensorWakePipelineLayout_);
+        sensorBoundsPipeline_ = compute(*context_, "threepp ocean sensor bounds", sensorWakeModule_, "reduceBounds",
+                                        sensorWakePipelineLayout_);
         displacePipeline_ = compute(*context_, "threepp ocean displacement pipeline", displaceModule_, "displace",
                                     displacePipelineLayout_);
     }
@@ -549,8 +560,41 @@ namespace threepp::webgpu {
         }
         wake.sensorOffset = static_cast<std::uint32_t>(sensorBytes / 8u);
         if (wake.resolution > 0u) sensorBytes += wakeCells * 8u;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            if (i < 3 && (state->mask & (1u << i)) == 0u) continue;
+            auto size = i < 3 ? state->cascades[i].size : wake.resolution;
+            const auto layers = i < 3 ? 1u : wake.layers;
+            auto source = i < 3 ? state->sensor.offsets[i] : wake.sensorOffset;
+            source |= 0x80000000u;// the source holds scalar heights on the first level
+            state->sensor.boundsOffsets[i] = static_cast<std::uint32_t>(sensorBytes / 8u);
+            while (size > 1u) {
+                const auto output = static_cast<std::uint32_t>(sensorBytes / 8u);
+                state->sensorBounds.push_back({size, layers, output, source, {}});
+                size = (size + 1u) / 2u;
+                sensorBytes += std::uint64_t(size) * size * layers * 8u;
+                source = output;
+            }
+        }
         state->sensor.heights = buffer(*context_, "threepp packed sensor ocean heights", sensorBytes,
                                        wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+        for (auto& level: state->sensorBounds) {
+            const SensorWakeUniforms params{{level.inputSize, level.layers, level.outputOffset, level.inputOffset}};
+            auto uniform = buffer(*context_, "threepp ocean bounds uniforms", sizeof(params),
+                                  wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, &params);
+            std::array<wgpu::BindGroupEntry, 3> entries{};
+            const std::array<wgpu::Buffer, 3> buffers{uniform, wake.fields[0], state->sensor.heights};
+            for (std::uint32_t b = 0; b < entries.size(); ++b) {
+                entries[b].binding = b;
+                entries[b].buffer = buffers[b];
+                entries[b].size = buffers[b].GetSize();
+            }
+            wgpu::BindGroupDescriptor descriptor{};
+            descriptor.label = "threepp ocean bounds group";
+            descriptor.layout = sensorWakeLayout_;
+            descriptor.entryCount = entries.size();
+            descriptor.entries = entries.data();
+            level.group = context_->device.CreateBindGroup(&descriptor);
+        }
         if (wake.resolution > 0u) {
             SensorWakeUniforms sensorWake{{wake.resolution, wake.layers, wake.sensorOffset, 0u}};
             wake.sensorUniforms = buffer(*context_, "threepp ocean sensor-wake uniforms", sizeof(sensorWake),
@@ -627,9 +671,17 @@ namespace threepp::webgpu {
         state.climateVersion = climate.version;
         state.sensor.climateView = defaultClimate_;
         state.sensor.climate = {};
+        state.sensor.minGain = {1.f, 1.f, 1.f, 0.f};
+        state.sensor.maxGain = state.sensor.minGain;
         if (climate.width && climate.height) {
             state.sensor.climateView = uploadClimate(*context_, climate.width, climate.height, climate.data.data());
             state.sensor.climate = {climate.originX, climate.originZ, climate.sizeX, climate.sizeZ};
+            for (std::size_t i = 0; i < climate.data.size(); i += 4) {
+                for (int c = 0; c < 3; ++c) {
+                    state.sensor.minGain[c] = std::min(state.sensor.minGain[c], climate.data[i + c]);
+                    state.sensor.maxGain[c] = std::max(state.sensor.maxGain[c], climate.data[i + c]);
+                }
+            }
         }
         return true;
     }
@@ -826,6 +878,16 @@ namespace threepp::webgpu {
                         (wake.resolution * wake.resolution * wake.layers + 63u) / 64u);
                 sensorWakePass.End();
             }
+
+            passDescriptor.label = "threepp ocean bounds";
+            auto boundsPass = encoder.BeginComputePass(&passDescriptor);
+            boundsPass.SetPipeline(sensorBoundsPipeline_);
+            for (const auto& level: state->sensorBounds) {
+                boundsPass.SetBindGroup(0, level.group);
+                const auto groups = ((level.inputSize + 1u) / 2u + 7u) / 8u;
+                boundsPass.DispatchWorkgroups(groups, groups, level.layers);
+            }
+            boundsPass.End();
 
             DisplaceUniforms displacement{};
             const auto geometry = state->mesh->geometry();

@@ -12,6 +12,7 @@
 #include "threepp/geometries/PlaneGeometry.hpp"
 #include "threepp/materials/MeshBasicMaterial.hpp"
 #include "threepp/math/MathUtils.hpp"
+#include "threepp/math/Ray.hpp"
 #include "threepp/objects/DisplacedMesh.hpp"
 #include "threepp/objects/InstancedMesh.hpp"
 #include "threepp/objects/Mesh.hpp"
@@ -19,6 +20,7 @@
 #include "threepp/scenes/Scene.hpp"
 
 #include <cmath>
+#include <random>
 
 using namespace threepp;
 using namespace webgputest;
@@ -33,6 +35,75 @@ namespace {
 
     LidarBeam beam(float x, float y, float z) {
         return {Vector3(0, 0, 0), Vector3(x, y, z).normalize()};
+    }
+
+    void compareBruteForce(WebGPURenderer& renderer, Scene& scene, PerspectiveCamera& camera,
+                           const std::shared_ptr<BoxGeometry>& box, const std::shared_ptr<Material>& material,
+                           Report& report) {
+        std::mt19937 rng(0x8098u);
+        std::uniform_real_distribution<float> unit(-1.f, 1.f);
+        std::vector<LidarBeam> rays;
+        struct Triangle {
+            Vector3 a, b, c;
+            int id;
+        };
+        std::vector<Triangle> triangles;
+        const auto* pos = box->getAttribute<float>("position");
+        const auto* index = box->getIndex();
+        for (unsigned row = 0; row < 2; ++row) {
+            auto batch = InstancedMesh::create(box, material, 4);
+            const int id = 201 + static_cast<int>(row);
+            renderer.setObjectInstanceId(*batch, id);
+            for (unsigned k = 0; k < 4; ++k) {
+                const Vector3 centre((float(k) - 1.5f) * 3.f, 1.8f * unit(rng), -8.f - 6.f * float(row));
+                auto rotation = Quaternion().setFromAxisAngle(Vector3(1, 2, 3).normalize(), unit(rng) * math::PI);
+                const auto world = Matrix4().compose(centre, rotation, Vector3(1.5f, 0.7f, 2.1f));
+                batch->setMatrixAt(k, world);
+                auto vertex = [&](std::size_t i) {
+                    const auto p = index->getX(i);
+                    return Vector3(pos->getX(p), pos->getY(p), pos->getZ(p)).applyMatrix4(world);
+                };
+                for (std::size_t i = 0; i < index->count(); i += 3) {
+                    triangles.push_back({vertex(i), vertex(i + 1), vertex(i + 2), id});
+                }
+                for (unsigned i = 0; i < 64; ++i) {
+                    const Vector3 origin(unit(rng), unit(rng), unit(rng));
+                    const Vector3 target = Vector3(centre).add(Vector3(unit(rng), unit(rng), unit(rng)));
+                    rays.push_back({origin, Vector3(target).sub(origin).normalize()});
+                }
+            }
+            scene.add(batch);
+        }
+        renderer.render(scene, camera);
+        std::vector<LidarReturn> hits;
+        renderer.scanLidar(rays, hits);
+        report.check(hits.size() == rays.size(), "all randomized BVH rays returned");
+        if (hits.size() != rays.size()) return;
+        float worstError = 0.f;
+        unsigned mismatches = 0, found = 0;
+        for (std::size_t i = 0; i < rays.size(); ++i) {
+            const Ray ray(rays[i].origin, rays[i].direction);
+            float nearest = 100.f;
+            int id = -1;
+            Vector3 point;
+            for (const auto& t: triangles) {
+                if (!ray.intersectTriangle(t.a, t.b, t.c, false, point)) continue;
+                const float distance = point.distanceTo(ray.origin);
+                if (distance < nearest) {
+                    nearest = distance;
+                    id = t.id;
+                }
+            }
+            mismatches += hits[i].hitInstanceId != id;
+            if (id >= 0) {
+                ++found;
+                worstError = std::max(worstError, std::abs(hits[i].distance - nearest));
+            }
+        }
+        report.check(mismatches == 0 && found > 0 && found < rays.size() && worstError <= 1e-4f,
+                     "BVH vs brute force across " + std::to_string(rays.size()) + " randomized rays: " +
+                             std::to_string(found) + " hits, " + std::to_string(mismatches) +
+                             " incorrect ids, max error " + std::to_string(worstError) + " m");
     }
 
 }// namespace
@@ -189,14 +260,33 @@ int main() {
             stage = 4;
             return;
         }
+        if (stage == 6) {
+            const float x = -3.25f;
+            renderer.scanLidar({{{x, -2.f, 0.f}, {1.f, 0.f, 0.f}}}, hits, params);
+            report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 &&
+                                 std::abs(hits[0].distance - 1.25f) < 1e-4f,
+                         "a horizontal ray hits the first of several FFT crests: " +
+                                 (hits.empty() ? std::string("no return") : describe(hits[0])));
+            scene.remove(*ocean);
+            compareBruteForce(renderer, scene, camera, box, material, report);
+            report.note("status: " + renderer.statusMessage());
+            report.publish();
+            done = true;
+            return;
+        }
         if (stage == 5) {
             renderer.scanLidar({beam(0, -1, 0)}, hits, params);
             report.check(hits.size() == 1 && hits[0].hitInstanceId == 42 &&
                                  std::abs(hits[0].distance - 1.875f) < 1e-4f,
                          "the sensor sees the wave attenuated by a live climate-map update");
-            report.note("status: " + renderer.statusMessage());
-            report.publish();
-            done = true;
+            ocean->clearWaveClimate();
+            auto& height = ocean->externalCascades[0].height;
+            for (unsigned z = 0; z < 8; ++z) {
+                for (unsigned x = 0; x < 8; ++x) {
+                    height[2u * (8u * z + x)] = 8.f * std::sin(math::PI * (x + 0.5f) / 2.f);
+                }
+            }
+            stage = 6;
             return;
         }
         renderer.scanLidar({beam(0, -1, 0)}, hits, params);

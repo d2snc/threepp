@@ -44,6 +44,9 @@ struct OceanInfo {
     wake: vec4u,   // resolution, layers, live mask, vec2 offset
     wakePatches: array<vec4f, 8>, // origin x/z, size, texel
     climate: vec4f,
+    boundsOffsets: vec4u,
+    minGain: vec4f,
+    maxGain: vec4f,
 };
 
 @group(0) @binding(0) var<storage, read> tlasNodes: array<Node>;
@@ -102,6 +105,11 @@ fn oceanBicubic(offset: u32, n: u32, uv: vec2f) -> f32 {
     return result;
 }
 
+fn rotateCascade(p: vec2f) -> vec2f {
+    return vec2f(0.894427191 * p.x - 0.447213595 * p.y,
+                 0.447213595 * p.x + 0.894427191 * p.y);
+}
+
 fn oceanHeightAt(p: vec2f) -> f32 {
     var height = 0.0;
     var wakeHeight = 0.0;
@@ -110,8 +118,7 @@ fn oceanHeightAt(p: vec2f) -> f32 {
         height += gain.x * oceanBicubic(ocean.offsets.x, ocean.counts.x, p / ocean.tiles.x) / ocean.tiles.x;
     }
     if ((ocean.counts.w & 2u) != 0u) {
-        let q = vec2f(0.894427191 * p.x - 0.447213595 * p.y,
-                      0.447213595 * p.x + 0.894427191 * p.y) / ocean.tiles.y;
+        let q = rotateCascade(p) / ocean.tiles.y;
         height += gain.y * oceanBicubic(ocean.offsets.y, ocean.counts.y, q) / ocean.tiles.y;
     }
     if ((ocean.counts.w & 4u) != 0u) {
@@ -139,57 +146,171 @@ fn oceanHeightAt(p: vec2f) -> f32 {
     return ocean.shape.x + height * ocean.tiles.w + wakeHeight;
 }
 
-fn insideOcean(p: vec2f) -> bool {
-    let delta = abs(p - ocean.extent.zw);
-    return delta.x <= ocean.extent.x && delta.y <= ocean.extent.y;
+// Each pyramid texel bounds descendants in a 2x2 block. Select a level
+// with at most four covered texels. The input rectangle includes the full
+// interpolation stencil, whose positive weights keep the result in range.
+fn fieldBounds(firstLevel: u32, field: u32, n: u32, layers: u32, layer: u32,
+               lower: vec2f, upper: vec2f, periodic: bool) -> vec2f {
+    if (n == 1u) { return vec2f(oceanHeights[field + layer].x); }
+    var lo = lower;
+    var hi = upper;
+    if (!periodic) {
+        lo = clamp(lo, vec2f(0.0), vec2f(f32(n - 1u)));
+        hi = clamp(hi, vec2f(0.0), vec2f(f32(n - 1u)));
+    }
+    var width = (n + 1u) / 2u;
+    var offset = firstLevel;
+    lo = floor(lo * 0.5);
+    hi = floor(hi * 0.5);
+    while (width > 1u && any(hi - lo > vec2f(1.0))) {
+        offset += width * width * layers;
+        width = (width + 1u) / 2u;
+        lo = floor(lo * 0.5);
+        hi = floor(hi * 0.5);
+    }
+    let base = offset + layer * width * width;
+    if (width == 1u) { return oceanHeights[base]; }
+    let x0 = wrapOceanIndex(i32(lo.x), width);
+    let y0 = wrapOceanIndex(i32(lo.y), width);
+    let x1 = wrapOceanIndex(i32(hi.x), width);
+    let y1 = wrapOceanIndex(i32(hi.y), width);
+    let a = oceanHeights[base + y0 * width + x0];
+    let b = oceanHeights[base + y0 * width + x1];
+    let c = oceanHeights[base + y1 * width + x0];
+    let d = oceanHeights[base + y1 * width + x1];
+    return vec2f(min(min(a.x, b.x), min(c.x, d.x)), max(max(a.y, b.y), max(c.y, d.y)));
 }
 
-// The mean plane seeds Newton refinement against the sampled FFT and wake.
-// Clip the search against the ocean footprint and the ray range first: a
-// crest can be in range even when the putative hit on the mean plane isn't.
-fn oceanHit(ray: Ray, maximum: f32) -> vec4f {
-    if (ocean.shape.z < 0.5 || ocean.counts.w == 0u || abs(ray.direction.y) < 1e-5) {
-        return vec4f(-1.0);
+fn surfaceBounds(start: vec2f, end: vec2f) -> vec2f {
+    var height = vec2f(ocean.shape.x);
+    for (var i = 0u; i < 3u; i++) {
+        if ((ocean.counts.w & (1u << i)) == 0u) { continue; }
+        let n = ocean.counts[i];
+        let scale = f32(n) / ocean.tiles[i];
+        let a = select(start, rotateCascade(start), i == 1u) * scale - 0.5;
+        let b = select(end, rotateCascade(end), i == 1u) * scale - 0.5;
+        let apron = select(1.0, 0.0, i == 2u);
+        let bounds = fieldBounds(ocean.boundsOffsets[i], ocean.offsets[i], n, 1u, 0u,
+                                 floor(min(a, b)) - apron, floor(max(a, b)) + (1.0 + apron), true);
+        let gains = vec2f(ocean.minGain[i], ocean.maxGain[i]) * (ocean.tiles.w / ocean.tiles[i]);
+        let p = bounds.x * gains;
+        let q = bounds.y * gains;
+        height += vec2f(min(min(p.x, p.y), min(q.x, q.y)), max(max(p.x, p.y), max(q.x, q.y)));
     }
+    let n = ocean.wake.x;
+    if (n > 0u) {
+        for (var layer = 0u; layer < ocean.wake.y; layer++) {
+            if ((ocean.wake.z & (1u << layer)) == 0u) { continue; }
+            let region = ocean.wakePatches[layer];
+            let lo = (min(start, end) - region.xy) / region.z;
+            let hi = (max(start, end) - region.xy) / region.z;
+            if (any(lo > vec2f(1.0)) || any(hi < vec2f(0.0))) { continue; }
+            let bounds = fieldBounds(ocean.boundsOffsets.w, ocean.wake.w, n, ocean.wake.y, layer,
+                                     floor(lo * f32(n) - 0.5), floor(hi * f32(n) - 0.5) + 1.0, false);
+            // Outside the wake patch the contribution is zero.
+            height += vec2f(min(bounds.x, 0.0), max(bounds.y, 0.0));
+        }
+    }
+    return height + vec2f(-1e-4, 1e-4);
+}
+
+fn surfaceResidual(ray: Ray, t: f32) -> f32 {
+    let p = ray.origin + t * ray.direction;
+    return p.y - oceanHeightAt(p.xz);
+}
+
+fn refineOceanHit(ray: Ray, start: f32, end: f32, positive: bool) -> f32 {
+    var lo = start;
+    var hi = end;
+    for (var i = 0u; i < 17u && hi - lo > 2e-5; i++) {
+        let mid = (lo + hi) * 0.5;
+        if (mid == lo || mid == hi) { break; }
+        if ((surfaceResidual(ray, mid) > 0.0) == positive) { lo = mid; }
+        else { hi = mid; }
+    }
+    return (lo + hi) * 0.5;
+}
+
+fn oceanNormalAt(ray: Ray, t: f32) -> vec4f {
+    let p = ray.origin.xz + t * ray.direction.xz;
+    let e = max(ocean.shape.y, 0.05);
+    let x = oceanHeightAt(p + vec2f(e, 0.0)) - oceanHeightAt(p - vec2f(e, 0.0));
+    let z = oceanHeightAt(p + vec2f(0.0, e)) - oceanHeightAt(p - vec2f(0.0, e));
+    return vec4f(t, x / (2.0 * e), z / (2.0 * e), 1.0);
+}
+
+// Clip to the water's footprint and the nearest mesh hit. The hierarchy
+// rejects intervals whose whole height range lies clear of the ray. Visit
+// the near half first, so a ray grazing several crests picks the first one.
+fn oceanHit(ray: Ray, maximum: f32) -> vec4f {
+    let miss = vec4f(-1.0);
+    if (ocean.shape.z < 0.5 || ocean.counts.w == 0u) { return miss; }
     var lo = ray.minDistance;
     var hi = maximum;
     let local = ray.origin.xz - ocean.extent.zw;
-    let direction = ray.direction.xz;
+    let horizontal = ray.direction.xz;
     for (var axis = 0u; axis < 2u; axis++) {
         let halfExtent = ocean.extent[axis];
-        if (abs(direction[axis]) < 1e-20) {
-            if (abs(local[axis]) > halfExtent) { return vec4f(-1.0); }
+        if (abs(horizontal[axis]) < 1e-20) {
+            if (abs(local[axis]) > halfExtent) { return miss; }
         } else {
-            let a = (-halfExtent - local[axis]) / direction[axis];
-            let b = ( halfExtent - local[axis]) / direction[axis];
+            let a = (-halfExtent - local[axis]) / horizontal[axis];
+            let b = ( halfExtent - local[axis]) / horizontal[axis];
             lo = max(lo, min(a, b));
             hi = min(hi, max(a, b));
-            if (lo > hi) { return vec4f(-1.0); }
+            if (lo > hi) { return miss; }
         }
     }
-    var t = clamp((ocean.shape.x - ray.origin.y) / ray.direction.y, lo, hi);
-    let epsilon = max(ocean.shape.y, 0.05);
-    var gradient = vec2f(0.0);
-    var residual = 1e30;
-    for (var iteration = 0u; iteration < 8u; iteration++) {
-        let point = ray.origin + t * ray.direction;
-        let centre = oceanHeightAt(point.xz);
-        gradient.x = (oceanHeightAt(point.xz + vec2f(epsilon, 0.0)) -
-                      oceanHeightAt(point.xz - vec2f(epsilon, 0.0))) / (2.0 * epsilon);
-        gradient.y = (oceanHeightAt(point.xz + vec2f(0.0, epsilon)) -
-                      oceanHeightAt(point.xz - vec2f(0.0, epsilon))) / (2.0 * epsilon);
-        residual = point.y - centre;
-        if (abs(residual) < 1e-4) { break; }
-        let derivative = ray.direction.y - dot(gradient, ray.direction.xz);
-        if (abs(derivative) < 1e-5) { return vec4f(-1.0); }
-        let next = clamp(t - clamp(residual / derivative, -10.0, 10.0), lo, hi);
-        if (next == t) { return vec4f(-1.0); }
-        t = next;
+    let speed = length(horizontal);
+    if (speed < 1e-6 && abs(ray.direction.y) > 1e-6) {
+        let t = (oceanHeightAt(ray.origin.xz) - ray.origin.y) / ray.direction.y;
+        if (t >= lo && t <= hi) { return oceanNormalAt(ray, t); }
+        return miss;
     }
-    let point = ray.origin + t * ray.direction;
-    residual = point.y - oceanHeightAt(point.xz);
-    if (!insideOcean(point.xz) || abs(residual) > 0.02) { return vec4f(-1.0); }
-    return vec4f(t, gradient.x, gradient.y, 1.0);
+    let coastal = surfaceBounds(ray.origin.xz + lo * horizontal, ray.origin.xz + hi * horizontal);
+    if (abs(ray.direction.y) > 1e-6) {
+        let a = (coastal.x - ray.origin.y) / ray.direction.y;
+        let b = (coastal.y - ray.origin.y) / ray.direction.y;
+        lo = max(lo, min(a, b));
+        hi = min(hi, max(a, b));
+    } else if (min(ray.origin.y + lo * ray.direction.y, ray.origin.y + hi * ray.direction.y) > coastal.y ||
+               max(ray.origin.y + lo * ray.direction.y, ray.origin.y + hi * ray.direction.y) < coastal.x) {
+        return miss;
+    }
+    if (hi < lo) { return miss; }
+    var leaf = 0.25;
+    for (var i = 0u; i < 3u; i++) {
+        if ((ocean.counts.w & (1u << i)) != 0u) {
+            leaf = min(leaf, 0.5 * ocean.tiles[i] / f32(ocean.counts[i]));
+        }
+    }
+    leaf = max(leaf, 0.02);
+    var remaining: array<vec2f, 24>;
+    var count = 1u;
+    remaining[0] = vec2f(lo, hi);
+    for (var i = 0u; i < 192u && count > 0u; i++) {
+        count--;
+        let segment = remaining[count];
+        let a = ray.origin + segment.x * ray.direction;
+        let b = ray.origin + segment.y * ray.direction;
+        let bounds = surfaceBounds(a.xz, b.xz);
+        if (min(a.y, b.y) > bounds.y || max(a.y, b.y) < bounds.x) { continue; }
+        let mid = (segment.x + segment.y) * 0.5;
+        if ((segment.y - segment.x) * speed <= leaf || count >= 23u || mid == segment.x || mid == segment.y) {
+            let fa = a.y - oceanHeightAt(a.xz);
+            let fm = surfaceResidual(ray, mid);
+            let fb = b.y - oceanHeightAt(b.xz);
+            if (abs(fa) < 1e-5) { return oceanNormalAt(ray, segment.x); }
+            if ((fa > 0.0) != (fm > 0.0)) { return oceanNormalAt(ray, refineOceanHit(ray, segment.x, mid, fa > 0.0)); }
+            if ((fm > 0.0) != (fb > 0.0)) { return oceanNormalAt(ray, refineOceanHit(ray, mid, segment.y, fm > 0.0)); }
+            if (abs(fb) < 1e-5) { return oceanNormalAt(ray, segment.y); }
+        } else {
+            remaining[count] = vec2f(mid, segment.y);
+            remaining[count + 1u] = vec2f(segment.x, mid);
+            count += 2u;
+        }
+    }
+    return miss;
 }
 
 fn boxHit(node: Node, origin: vec3<f32>, direction: vec3<f32>, minT: f32, maxT: f32) -> bool {
@@ -235,13 +356,6 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     var best = ray.maxDistance;
     var bestNormal = vec3<f32>(0.0);
     var bestId = -1;
-    let sea = oceanHit(ray, best);
-    if (sea.w > 0.5) {
-        best = sea.x;
-        bestNormal = normalize(vec3f(-sea.y, 1.0, -sea.z));
-        if (dot(bestNormal, ray.direction) > 0.0) { bestNormal = -bestNormal; }
-        bestId = ocean.ids.x;
-    }
     var tlasIndex = 0u;
     while (tlasIndex < scan.tlasCount) {
         let top = tlasNodes[tlasIndex];
@@ -285,6 +399,13 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
             }
         }
         tlasIndex++;
+    }
+    let sea = oceanHit(ray, best);
+    if (sea.w > 0.5) {
+        best = sea.x;
+        bestNormal = normalize(vec3f(-sea.y, 1.0, -sea.z));
+        if (dot(bestNormal, ray.direction) > 0.0) { bestNormal = -bestNormal; }
+        bestId = ocean.ids.x;
     }
     var out: Hit;
     if (bestId >= 0) {
