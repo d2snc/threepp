@@ -122,7 +122,8 @@ size in CSS pixels; `setPixelRatio` scales the internal resolution, not the canv
 Not drawn yet: render targets, lines, points, skinned meshes, cube-map environments and per-material
 `envMap` (the scene environment is used), clipping planes and the Vulkan ocean's shore
 refraction/foam extensions. Radar and sonar compare their BVH hit with a procedural intersection
-of the same packed FFT and producer-wake height fields. The USV supplies coastal shoaling and
+of the same packed FFT and producer-wake height fields. GPU min/max pyramids bound each search
+interval, and bisection refines the first detected crossing. The USV supplies coastal shoaling and
 depth-limited wave gains baked from the terrain height grid. The renderer and sensors share that
 wave-climate map with the C++ height sampler. WebGPU uses a spatial wave equation for producer
 ripples. Their dispersion is not yet matched against the Vulkan spectral solver.
@@ -143,3 +144,16 @@ python3 tests/webgpu/run_browser_tests.py --build build/wasm-webgpu
 
 runs the browser tests in headless Chrome on SwiftShader, the software adapter, so no GPU is needed.
 See [tests/webgpu/README.md](../tests/webgpu/README.md).
+
+On Linux with both Intel and NVIDIA adapters, select the NVIDIA Vulkan driver and run Chrome
+through X11 for the hardware benchmark:
+
+```shell
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+  python3 tests/webgpu/run_browser_tests.py --build build/wasm-webgpu --gpu --headed \
+  --chrome-arg=--ozone-platform=x11 --chrome-arg=--use-angle=vulkan \
+  -k usv_radar_sonar_web_performance
+```
+
+The benchmark reports the frame-time distribution, sonar rate, antenna RPM, radar backlog
+and p95 timings for terrain updates, render submission, radar, the PPI and both sonar stages.

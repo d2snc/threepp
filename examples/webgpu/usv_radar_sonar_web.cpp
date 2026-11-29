@@ -110,14 +110,18 @@ namespace {
         const node = document.getElementById('usv-status');
         if (!node) return;
         const adapter = UTF8ToString(rendererStatus);
-        node.textContent = `MARINER  ${(speed / 0.5144).toFixed(1)} kn  ${heading.toFixed(1).padStart(5)} deg  ${autopilot ? 'AUTOPILOT' : 'MANUAL'}\n` +
-          `WebGPU  ${fps.toFixed(0)} fps  escala ${scale.toFixed(2)}  ${adapter}\n` +
-          `radar ${radarScans} leituras  |  sonar ${sonarPings} pings\n` +
-          `W/S throttle  A/D leme  P piloto  N norte  L labels  M multipath  1-4 alcance`;
+        const now = performance.now();
+        if (!node.usvStatusTime || now - node.usvStatusTime >= 150) {
+            node.usvStatusTime = now;
+            node.textContent = `MARINER  ${(speed / 0.5144).toFixed(1)} kn  ${heading.toFixed(1).padStart(5)} deg  ${autopilot ? 'AUTOPILOT' : 'MANUAL'}\n` +
+              `WebGPU  ${fps.toFixed(0)} fps  escala ${scale.toFixed(2)}  ${adapter}\n` +
+              `radar ${radarScans} leituras  |  sonar ${sonarPings} pings\n` +
+              `W/S throttle  A/D leme  P piloto  N norte  L labels  M multipath  1-4 alcance`;
+        }
         window.__threeppUsv = {speed, heading, autopilot: !!autopilot, fps, scale, adapter, radarScans, sonarPings,
                                eye: [eyeX, eyeY, eyeZ], target: [targetX, targetY, targetZ],
                                rangeIndex, rain: !!rain, uiWantsMouse: !!uiWantsMouse};
-        window.__threeppUsvMeasurements?.push({time: performance.now(), frameMs, bearing, pendingSpokes,
+        window.__threeppUsvMeasurements?.push({time: now, frameMs, bearing, pendingSpokes,
                                                sonarFrames: sonarPings, terrainMs, renderMs, radarMs, ppiMs,
                                                sonarTraceMs, sonarFoldMs});
     });
@@ -125,9 +129,14 @@ namespace {
     EM_JS(void, updateUsvPanel, (int panel, const std::uint8_t* rgba, int width, int height), {
         const canvas = document.getElementById(panel === 0 ? 'usv-ppi' : 'usv-fan');
         if (!canvas || !rgba || width <= 0 || height <= 0) return;
-        if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-        const bytes = HEAPU8.slice(rgba, rgba + width * height * 4);
-        canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer), width, height), 0, 0);
+        const context = canvas.getContext('2d');
+        if (!canvas.usvPixels || canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+            canvas.usvPixels = context.createImageData(width, height);
+        }
+        canvas.usvPixels.data.set(HEAPU8.subarray(rgba, rgba + width * height * 4));
+        context.putImageData(canvas.usvPixels, 0, 0);
     });
 
     EM_JS(void, showUsvError, (const char* message), {
@@ -451,6 +460,7 @@ int main() {
         terrainOptions.forest = false;
         terrainOptions.cars = false;
         terrainOptions.cliffShell = false;
+        terrainOptions.tileBakesInFlight = 3;// five other workers are available for sonar
         auto terrain = terrain::GeoScene::create(terrainOptions);
         scene->add(terrain);
         for (const auto& [name, id]: std::array{
@@ -570,6 +580,7 @@ int main() {
         sonarModel.surfaceY = 0;
         sonarModel.surfaceRmsHeight = static_cast<float>(weather->significantWaveHeight() / 4.0);
         auto sonar = std::make_shared<ImagingSonar>(sonarModel);
+        sonar->threads = 5;
         sonar->materials.set(ID_SEA, AcousticMaterial::SeaSurface());
         sonar->materials.set(ID_WRECK, AcousticMaterial::Steel());
         sonar->materials.set(ID_OTTERX, AcousticMaterial::Steel());
@@ -662,13 +673,16 @@ int main() {
         double simTime = 0, nextPing = 0;
         std::vector<usvtruth::PoseSample> sensorPoses;
         std::array<float, 16> sonarPose{};
+        std::array<float, 16> pendingSonarPose{}, foldingSonarPose{};
         double captureStarted = 0;
         double terrainWarmStart = 0;
         unsigned terrainStableFrames = 0;
         std::uint64_t previousTerrain = 0;
         bool warmingTerrain = shotMode;
-        double sonarTraceStarted = 0, sonarFoldStarted = 0, sonarTraceMs = 0, sonarFoldMs = 0;
+        double sonarTraceStarted = 0, sonarFoldStarted = 0, sonarFoldTime = 0;
+        double tracedSonarMs = 0, sonarTraceMs = 0, sonarFoldMs = 0;
         double radarMs = 0, ppiMs = 0;
+        double lastPpiDraw = -1000;
         std::optional<float> chaseYaw;
         struct {
             std::vector<unsigned char> rgb;
@@ -731,6 +745,13 @@ int main() {
             else if (event.key >= Key::NUM_1 && event.key <= Key::NUM_4) rangeIndex = static_cast<int>(event.key) - static_cast<int>(Key::NUM_1);
         });
 
+        auto drawPpi = [&] {
+            ppi.style.showLabels = labels;
+            ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
+                     rangesNm[rangeIndex] * 1852.f);
+            updateUsvPanel(0, ppi.rgba().data(), ppi.size(), ppi.size());
+        };
+
         auto updateSensors = [&](bool fireSonar) {
             const double radarStarted = emscripten_get_now();
             radar->setSimTime(simTime);
@@ -743,35 +764,42 @@ int main() {
             }
             const double ppiStarted = emscripten_get_now();
             radarMs = ppiStarted - radarStarted;
-            ppi.style.showLabels = labels;
-            ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
-                     rangesNm[rangeIndex] * 1852.f);
-            updateUsvPanel(0, ppi.rgba().data(), ppi.size(), ppi.size());
-            ppiMs = emscripten_get_now() - ppiStarted;
+            ppiMs = 0;
+            if (!shotMode && ppiStarted - lastPpiDraw >= 1000.0 / 30.0) {
+                drawPpi();
+                lastPpiDraw = ppiStarted;
+                ppiMs = emscripten_get_now() - ppiStarted;
+            }
 
             sonarTraceMs = sonarFoldMs = 0;
-            if (sonar->pingFired() && sonar->pingReady(renderer) && sonar->pingCollectAsync(renderer)) {
-                sonarFoldStarted = emscripten_get_now();
-            }
             if (sonar->frameReady() && sonar->takeFrame(sonarFrame)) {
                 haveSonarFrame = true;
                 ++sonarFrames;
-                sonarTraceMs = sonarFoldStarted - sonarTraceStarted;
+                sonarTraceMs = tracedSonarMs;
                 sonarFoldMs = emscripten_get_now() - sonarFoldStarted;
+                if (auditMode) sonarPose = foldingSonarPose;
                 fan.showLabels = labels;
                 fan.draw(sonarFrame, sonar->model.horizontalFov);
                 updateUsvPanel(1, fan.rgba().data(), fan.width(), fan.height());
             }
+            if (!sonar->folding() && sonar->pingFired() && sonar->pingReady(renderer) && sonar->pingCollectAsync(renderer)) {
+                sonarFoldStarted = emscripten_get_now();
+                sonarFoldTime = sonar->lastScanTime();
+                tracedSonarMs = sonarFoldStarted - sonarTraceStarted;
+                if (auditMode) foldingSonarPose = pendingSonarPose;
+            }
             constexpr double pingPeriod = 0.1;
             const double sincePingDeadline = simTime - nextPing + 1e-9;
-            const bool finalFrameReady = captureStarted > 0 && haveSonarFrame && sonarFrame.time == simTime;
-            if (fireSonar && !finalFrameReady && !sonar->pingFired() && !sonar->folding() && sincePingDeadline >= 0) {
+            const bool finalPingStarted = captureStarted > 0 &&
+                    ((haveSonarFrame && sonarFrame.time == simTime) || (sonar->folding() && sonarFoldTime == simTime));
+            // A new GPU scan can overlap the CPU synthesis of the previous ping.
+            if (fireSonar && !finalPingStarted && !sonar->pingFired() && sincePingDeadline >= 0) {
                 sonar->model.surfaceMultipath = multipath;
                 sonar->setSimTime(simTime);
                 sonar->pingBegin(renderer);
                 if (sonar->pingFired()) {
                     sonarTraceStarted = emscripten_get_now();
-                    if (auditMode) sonarPose = sonar->matrixWorld->elements;
+                    if (auditMode) pendingSonarPose = sonar->matrixWorld->elements;
                     // Keep the 10 Hz phase across uneven frame intervals.
                     // If folding took too long, skip expired deadlines.
                     nextPing += (1 + std::floor(sincePingDeadline / pingPeriod)) * pingPeriod;
@@ -797,6 +825,7 @@ int main() {
                 const auto status = rig.readout();
                 if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && sonarFrame.time == simTime && !sonar->pingFired() &&
                     !sonar->folding() && radar->scansCollected() > 0 && radar->pendingSpokes() == 0) {
+                    drawPpi();
                     if (auditMode) {
                         try {
                             usvtruth::write("/usv_audit.bin", *terrain, *ocean, *radar, *sonar, sonarFrame, sonarPose,

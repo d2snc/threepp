@@ -141,6 +141,8 @@ namespace threepp::terrain {
         // TileTerrainOptions::stageFrames for the terrain tiles: a finished
         // bake attached hidden and swapped in this many updates later. 0 = off.
         int tileStageFrames = 0;
+        // Maximum number of terrain tile bakes in flight.
+        int tileBakesInFlight = 4;
         // Steepest ground a parked car is allowed to stand on, in degrees. OSM
         // land use is drawn in plan view, so a `parking` polygon can be draped
         // over a mountainside — the Ålesund pack has one at world XZ (684, -85)
@@ -553,6 +555,7 @@ namespace threepp::terrain {
             tileOpts.mergeFactor = 1.7f;
             tileOpts.splatTexelsPerQuad = 2;// 4 is flicker-identical and 4x the bake
             tileOpts.asyncBake = true;
+            tileOpts.maxBakesInFlight = std::max(1, o.tileBakesInFlight);
             // Road-aware LOD: corridor tiles refine ~2.2x sooner so the painted
             // roadbed stays crisp at mid distance.
             tileOpts.refineBias = [this](float cx, float cz, float half) {

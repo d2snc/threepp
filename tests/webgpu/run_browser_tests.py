@@ -753,10 +753,11 @@ def test_usv_shot(s: Session, seconds=0.25):
     audit = s.eval("fetch(window.__threeppUsvShot.audit.url).then(r => r.arrayBuffer()).then(data => {"
                    "  const len = new DataView(data).getUint32(8, true);"
                    "  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 12, len)));"
-                   "  return {arrays:Object.keys(header.arrays), bytes:data.byteLength};"
+                   "  return {arrays:Object.keys(header.arrays), bytes:data.byteLength, pingTime:header.sonar.time};"
                    "})", await_promise=True)
     s.expect({"radar_snr", "radar_label", "sonar_level", "sonar_label", "radar_height", "sonar_height", "poses"}
              <= set(audit["arrays"]), f"missing audit arrays: {audit}")
+    s.expect(audit["pingTime"] == seconds, f"the final sonar ping was taken at t={audit['pingTime']}")
     if s.out_dir:
         s.eval("document.querySelector('#usv-downloads a[download=\"usv_audit.bin\"]').click()")
         expected = s.out_dir / s.case_name / "usv_audit.bin"
