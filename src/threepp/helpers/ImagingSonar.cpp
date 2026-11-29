@@ -97,7 +97,7 @@ bool ImagingSonar::pingCollectAsync(SensorRayTracer& tracer) {
     handle_ = SensorRayTracer::kNoScan;
     returns_.clear();
     if (!tracer.scanLidarCollect(h, returns_)) return false;
-    asyncReturns_ = returns_;
+    asyncReturns_.swap(returns_);
     asyncPending_ = true;
     fold_ = std::async(std::launch::async, [this, m = model, mats = materials, o = origin_, rot = rotation_,
                                             key = pingKey_, t = lastScanTime(), n = threads] {

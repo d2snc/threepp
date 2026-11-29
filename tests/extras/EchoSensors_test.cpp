@@ -234,8 +234,9 @@ TEST_CASE("ImagingSonar: the frame is a pure function of its inputs") {
     auto model = quietSonar();
     model.noiseSpectrumLevelDb = 45.f;
     model.volumeBackscatterDb = -70.f;
+    model.surfaceMultipath = true;
     const ImagingSonarSynthesizer syn(model);
-    const Vector3 origin(0, 0, 0);
+    const Vector3 origin(0, -1, 0);
     const auto returns = targetColumn(syn, origin, -8.f, 4.f, 7.5f, 3);
 
     SonarFrame a, b, c;
@@ -244,6 +245,7 @@ TEST_CASE("ImagingSonar: the frame is a pure function of its inputs") {
     syn.synthesize(model, AcousticMaterials{}, returns, origin, Matrix3{}, 43, c, 4);
     CHECK(a.levelDb == b.levelDb);
     CHECK(a.label == b.label);
+    CHECK(a.labelKind == b.labelKind);
     CHECK(a.levelDb != c.levelDb);// another ping, other noise
 }
 
