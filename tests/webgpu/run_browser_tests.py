@@ -797,8 +797,13 @@ def test_usv_performance(s: Session):
     quarter = max(1, len(samples) // 4)
     backlog_start = statistics.median(sample["pendingSpokes"] for sample in samples[:quarter])
     backlog_end = statistics.median(sample["pendingSpokes"] for sample in samples[-quarter:])
+    stages = []
+    for key in ("terrainMs", "renderMs", "radarMs", "ppiMs", "sonarTraceMs", "sonarFoldMs"):
+        times = sorted(sample[key] for sample in samples if sample[key] > 0)
+        if times:
+            stages.append(f"{key.removesuffix('Ms')} {times[math.ceil(0.95 * len(times)) - 1]:.1f} ms")
     summary = (f"{status}: {fps:.1f} FPS, p95 {p95:.1f} ms, {sonar_hz:.1f} sonar frames/s, "
-               f"{rpm:.1f} rpm, median pending spokes {backlog_start:g} -> {backlog_end:g}")
+               f"{rpm:.1f} rpm, median pending spokes {backlog_start:g} -> {backlog_end:g}; p95 " + ", ".join(stages))
     # Allow a small fraction of a revolution for an in-flight radar batch at
     # either end, while rejecting a backlog that grows across the window.
     s.expect(fps >= 30 and p95 < 50 and sonar_hz >= 9 and abs(rpm - 24) < 0.5 and

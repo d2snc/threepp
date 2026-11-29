@@ -105,7 +105,8 @@ namespace {
            int radarScans, int sonarPings, const char* rendererStatus,
            double eyeX, double eyeY, double eyeZ, double targetX, double targetY, double targetZ,
            int rangeIndex, int rain, int uiWantsMouse, double frameMs, double bearing,
-           int pendingSpokes, int sonarFrames), {
+           int pendingSpokes, double terrainMs, double renderMs, double radarMs, double ppiMs,
+           double sonarTraceMs, double sonarFoldMs), {
         const node = document.getElementById('usv-status');
         if (!node) return;
         const adapter = UTF8ToString(rendererStatus);
@@ -116,7 +117,9 @@ namespace {
         window.__threeppUsv = {speed, heading, autopilot: !!autopilot, fps, scale, adapter, radarScans, sonarPings,
                                eye: [eyeX, eyeY, eyeZ], target: [targetX, targetY, targetZ],
                                rangeIndex, rain: !!rain, uiWantsMouse: !!uiWantsMouse};
-        window.__threeppUsvMeasurements?.push({time: performance.now(), frameMs, bearing, pendingSpokes, sonarFrames});
+        window.__threeppUsvMeasurements?.push({time: performance.now(), frameMs, bearing, pendingSpokes,
+                                               sonarFrames: sonarPings, terrainMs, renderMs, radarMs, ppiMs,
+                                               sonarTraceMs, sonarFoldMs});
     });
 
     EM_JS(void, updateUsvPanel, (int panel, const std::uint8_t* rgba, int width, int height), {
@@ -418,7 +421,7 @@ int main() {
         WebGPURenderer renderer(canvas);
         renderer.toneMapping = ToneMapping::ACESFilmic;
         renderer.setClearColor(Color(0x7898ad));
-        const float shotTime = static_cast<float>(queryNumber("shot", 0));
+        const double shotTime = queryNumber("shot", 0);
         const bool shotMode = std::isfinite(shotTime) && shotTime > 0.f;
         const bool auditMode = shotMode && queryFlag("audit");
         const double requestedScale = queryNumber("renderScale", -1.0);
@@ -660,6 +663,12 @@ int main() {
         std::vector<usvtruth::PoseSample> sensorPoses;
         std::array<float, 16> sonarPose{};
         double captureStarted = 0;
+        double terrainWarmStart = 0;
+        unsigned terrainStableFrames = 0;
+        std::uint64_t previousTerrain = 0;
+        bool warmingTerrain = shotMode;
+        double sonarTraceStarted = 0, sonarFoldStarted = 0, sonarTraceMs = 0, sonarFoldMs = 0;
+        double radarMs = 0, ppiMs = 0;
         std::optional<float> chaseYaw;
         struct {
             std::vector<unsigned char> rgb;
@@ -723,6 +732,7 @@ int main() {
         });
 
         auto updateSensors = [&](bool fireSonar) {
+            const double radarStarted = emscripten_get_now();
             radar->setSimTime(simTime);
             radar->update(renderer);
             if (auditMode && (sensorPoses.empty() || sensorPoses.back()[0] < simTime)) {
@@ -731,26 +741,36 @@ int main() {
                 sensorPoses.push_back({simTime, p.x, p.y, p.z, otterX->position.x, otterX->position.z,
                                        otter->position.x, otter->position.z});
             }
+            const double ppiStarted = emscripten_get_now();
+            radarMs = ppiStarted - radarStarted;
             ppi.style.showLabels = labels;
             ppi.draw(radar->image(), simTime, radar->headingDeg(), radar->antennaBearingDeg(), northUp,
                      rangesNm[rangeIndex] * 1852.f);
             updateUsvPanel(0, ppi.rgba().data(), ppi.size(), ppi.size());
+            ppiMs = emscripten_get_now() - ppiStarted;
 
-            if (sonar->pingFired() && sonar->pingReady(renderer)) sonar->pingCollectAsync(renderer);
+            sonarTraceMs = sonarFoldMs = 0;
+            if (sonar->pingFired() && sonar->pingReady(renderer) && sonar->pingCollectAsync(renderer)) {
+                sonarFoldStarted = emscripten_get_now();
+            }
             if (sonar->frameReady() && sonar->takeFrame(sonarFrame)) {
                 haveSonarFrame = true;
                 ++sonarFrames;
+                sonarTraceMs = sonarFoldStarted - sonarTraceStarted;
+                sonarFoldMs = emscripten_get_now() - sonarFoldStarted;
                 fan.showLabels = labels;
                 fan.draw(sonarFrame, sonar->model.horizontalFov);
                 updateUsvPanel(1, fan.rgba().data(), fan.width(), fan.height());
             }
             constexpr double pingPeriod = 0.1;
             const double sincePingDeadline = simTime - nextPing + 1e-9;
-            if (fireSonar && !sonar->pingFired() && !sonar->folding() && sincePingDeadline >= 0) {
+            const bool finalFrameReady = captureStarted > 0 && haveSonarFrame && sonarFrame.time == simTime;
+            if (fireSonar && !finalFrameReady && !sonar->pingFired() && !sonar->folding() && sincePingDeadline >= 0) {
                 sonar->model.surfaceMultipath = multipath;
                 sonar->setSimTime(simTime);
                 sonar->pingBegin(renderer);
                 if (sonar->pingFired()) {
+                    sonarTraceStarted = emscripten_get_now();
                     if (auditMode) sonarPose = sonar->matrixWorld->elements;
                     // Keep the 10 Hz phase across uneven frame intervals.
                     // If folding took too long, skip expired deadlines.
@@ -761,11 +781,21 @@ int main() {
 
         canvas.animate([&] {
             const double now = emscripten_get_now();
+            if (warmingTerrain) {
+                if (terrainWarmStart == 0) terrainWarmStart = now;
+                terrain->update(camera.position, {rig.position()});
+                const auto state = terrain->stats();
+                terrainStableFrames = state.tiles > 0 && state.baking == 0 && state.treeSignature == previousTerrain
+                        ? terrainStableFrames + 1u : 0u;
+                previousTerrain = state.treeSignature;
+                warmingTerrain = terrainStableFrames < 20u && now - terrainWarmStart < 60000;
+                return;
+            }
             if (captureStarted > 0) {
-                if (!haveSonarFrame) nextPing = std::min(nextPing, simTime);
-                updateSensors(!haveSonarFrame);
+                if (!haveSonarFrame || sonarFrame.time != simTime) nextPing = std::min(nextPing, simTime);
+                updateSensors(!haveSonarFrame || sonarFrame.time != simTime);
                 const auto status = rig.readout();
-                if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && !sonar->pingFired() &&
+                if (capture.delivered && !capture.rgb.empty() && haveSonarFrame && sonarFrame.time == simTime && !sonar->pingFired() &&
                     !sonar->folding() && radar->scansCollected() > 0 && radar->pendingSpokes() == 0) {
                     if (auditMode) {
                         try {
@@ -790,9 +820,9 @@ int main() {
                 }
                 return;
             }
-            const double frameStep = shotMode ? 1.0 / 30.0 : std::clamp(clock.getDelta(), 1.f / 240.f, 0.05f);
+            const double frameStep = shotMode ? 1.0 / 30.0 : std::clamp(clock.getDelta(), 1.f / 240.f, 0.25f);
             const double nextTime = shotMode && simTime + frameStep + 1e-9 >= shotTime
-                    ? double(shotTime) : simTime + frameStep;
+                    ? shotTime : simTime + frameStep;
             const float dt = static_cast<float>(nextTime - simTime);
             simTime = nextTime;
             const bool uiCapturesKeyboard = shotMode || ImGui::GetIO().WantCaptureKeyboard;
@@ -867,7 +897,9 @@ int main() {
                                                                 rig.position().z + 19.f * std::cos(chase))));
                 camera.lookAt(viewTarget);
             }
+            const double terrainStarted = emscripten_get_now();
             terrain->update(camera.position, {rig.position()});
+            const double terrainMs = emscripten_get_now() - terrainStarted;
 
             renderer.setSimTime(simTime);
             webgpuRain.update(*weather, simTime, camera.position);
@@ -885,7 +917,9 @@ int main() {
                 ui.render();
                 orbit.enabled = orbitView && !ImGui::GetIO().WantCaptureMouse;
             }
+            const double renderStarted = emscripten_get_now();
             renderer.render(*scene, camera);
+            const double renderMs = emscripten_get_now() - renderStarted;
             updateSensors(true);
 
             const double frameMs = emscripten_get_now() - frameStarted;
@@ -897,7 +931,8 @@ int main() {
                             renderer.statusMessage().c_str(), camera.position.x, camera.position.y, camera.position.z,
                             viewTarget.x, viewTarget.y, viewTarget.z, rangeIndex, rainEnabled,
                             ImGui::GetIO().WantCaptureMouse, frameMs, radar->antennaBearingDeg(),
-                            static_cast<int>(radar->pendingSpokes()), sonarFrames);
+                            static_cast<int>(radar->pendingSpokes()), terrainMs, renderMs, radarMs, ppiMs,
+                            sonarTraceMs, sonarFoldMs);
         });
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
