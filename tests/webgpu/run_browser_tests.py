@@ -759,12 +759,18 @@ def test_usv_shot(s: Session, seconds=0.25):
              <= set(audit["arrays"]), f"missing audit arrays: {audit}")
     s.expect(audit["pingTime"] == seconds, f"the final sonar ping was taken at t={audit['pingTime']}")
     if s.out_dir:
-        s.eval("document.querySelector('#usv-downloads a[download=\"usv_audit.bin\"]').click()")
-        expected = s.out_dir / s.case_name / "usv_audit.bin"
-        until = time.monotonic() + 10
-        while not expected.is_file() and time.monotonic() < until:
-            s.sleep(0.25)
-        s.expect(expected.is_file() and expected.stat().st_size == audit["bytes"], "audit file download failed")
+        output = s.out_dir / s.case_name
+        sizes = s.eval("Object.fromEntries(Object.entries(window.__threeppUsvShot.files)"
+                       ".map(([name, file]) => [name, file.size]))")
+        sizes["usv_audit.bin"] = audit["bytes"]
+        for name, size in sizes.items():
+            selector = f"#usv-downloads a[download={json.dumps(name)}]"
+            s.eval(f"document.querySelector({json.dumps(selector)}).click()")
+            file = output / name
+            until = time.monotonic() + 10
+            while (not file.is_file() or file.stat().st_size != size) and time.monotonic() < until:
+                s.sleep(0.25)
+            s.expect(file.is_file() and file.stat().st_size == size, f"{name} download failed")
     return (f"t={truth['time']}, {truth['radar']['scans_collected']} radar scans, {truth['sonar']['pings']} sonar pings, "
             f"fixed camera, decoded PNG sizes {image_sizes}")
 

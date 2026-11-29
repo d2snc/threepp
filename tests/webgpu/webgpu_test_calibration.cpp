@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <future>
 #include <span>
 
 using namespace threepp;
@@ -87,17 +88,23 @@ namespace {
         report.check(hits.size() == rays.size(), "sonar readback contains every ray");
         if (hits.size() != rays.size()) return;
         const auto reference = sphereReference(rays, centre, radius);
-        EchoLevels levels;
-        SonarFrame gpuFrame, analyticFrame;
-        for (int seed = 0; seed < seeds; ++seed) {
-            m.seed = 1000 + seed;
-            syn.synthesize(m, mats, hits, origin, Matrix3{}, 1, gpuFrame, 4);
-            syn.synthesize(m, mats, reference, origin, Matrix3{}, 1, analyticFrame, 1);
-            const auto index = gpuFrame.index(beam, bin);
-            levels.add(gpuFrame.levelDb[index], analyticFrame.levelDb[index],
-                       gpuFrame.label[index] == targetId && analyticFrame.label[index] == targetId);
-        }
-        levels.check(report, "sonar");
+        auto fold = std::async(std::launch::async, [&] {
+            EchoLevels levels;
+            SonarFrame gpuFrame, analyticFrame;
+            for (int seed = 0; seed < seeds; ++seed) {
+                m.seed = 1000 + seed;
+                syn.synthesize(m, mats, hits, origin, Matrix3{}, 1, gpuFrame, 4);
+                syn.synthesize(m, mats, reference, origin, Matrix3{}, 1, analyticFrame, 1);
+                const auto index = gpuFrame.index(beam, bin);
+                levels.add(gpuFrame.levelDb[index], analyticFrame.levelDb[index],
+                           gpuFrame.label[index] == targetId && analyticFrame.label[index] == targetId);
+            }
+            return levels;
+        });
+        // As in the app, let the browser recycle its pthread workers while
+        // the sonar background job waits for each parallel partition.
+        while (fold.wait_for(std::chrono::seconds(0)) != std::future_status::ready) emscripten_sleep(0);
+        fold.get().check(report, "sonar");
     }
 
     struct Column {
