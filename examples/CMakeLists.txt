@@ -4,30 +4,41 @@ include(LibConfig.cmake)
 
 add_subdirectory(libs)
 
-add_example(NAME "demo" LINK_IMGUI WEB WEB_EMBED
-        "${THREEPP_DATA_DIR}/fonts@data/fonts"
-)
+if (THREEPP_WITH_WEBGPU)
+    # The WebGPU configuration (Emscripten only) builds the WebGPU pages and
+    # nothing else. threepp carries -pthread, ASYNCIFY and Emdawnwebgpu as
+    # INTERFACE link options there, so every WebGL example would otherwise link
+    # with them too: a 25-80 s link each, for pages that use none of it. The
+    # WebGL examples stay in the plain `wasm` preset.
+    include(webgpu/AddWebGPUPage.cmake)
+    add_subdirectory(webgpu)
+    add_subdirectory("${PROJECT_SOURCE_DIR}/tests/webgpu" "${CMAKE_CURRENT_BINARY_DIR}/webgpu-tests")
+else ()
+    add_example(NAME "demo" LINK_IMGUI WEB WEB_EMBED
+            "${THREEPP_DATA_DIR}/fonts@data/fonts"
+    )
 
-add_subdirectory(animation)
-add_subdirectory(audio)
-add_subdirectory(controls)
-add_subdirectory(extras)
-add_subdirectory(geometries)
-add_subdirectory(helpers)
-add_subdirectory(lights)
-add_subdirectory(loaders)
-add_subdirectory(misc)
-add_subdirectory(objects)
-add_subdirectory(postprocessing)
-add_subdirectory(shaders)
-add_subdirectory(textures)
+    add_subdirectory(animation)
+    add_subdirectory(audio)
+    add_subdirectory(controls)
+    add_subdirectory(extras)
+    add_subdirectory(geometries)
+    add_subdirectory(helpers)
+    add_subdirectory(lights)
+    add_subdirectory(loaders)
+    add_subdirectory(misc)
+    add_subdirectory(objects)
+    add_subdirectory(postprocessing)
+    add_subdirectory(shaders)
+    add_subdirectory(textures)
 
-if (THREEPP_WITH_VULKAN)
-    add_subdirectory(vulkan)
-endif ()
+    if (THREEPP_WITH_VULKAN)
+        add_subdirectory(vulkan)
+    endif ()
 
-if (THREEPP_BUILD_EXAMPLE_PROJECTS)
-    add_subdirectory(projects)
+    if (THREEPP_BUILD_EXAMPLE_PROJECTS)
+        add_subdirectory(projects)
+    endif ()
 endif ()
 
 if (DEFINED EMSCRIPTEN)

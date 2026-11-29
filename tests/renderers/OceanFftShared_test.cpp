@@ -27,8 +27,13 @@
 // there fails.
 
 #include "threepp/canvas/Canvas.hpp"
+#include "threepp/geometries/PlaneGeometry.hpp"
+#include "threepp/materials/MeshBasicMaterial.hpp"
+#include "threepp/math/MathUtils.hpp"
 #include "threepp/renderers/vulkan/VulkanContext.hpp"
+#include "threepp/renderers/vulkan/shaders/vulkan_shared.h"
 #include "threepp/renderers/vulkan/water/OceanFFT.hpp"
+#include "OceanGpuParity.hpp"
 
 #include <GLFW/glfw3.h>
 
@@ -106,7 +111,7 @@ namespace {
 
     // An RG32F N x N storage image, left in GENERAL, and a host buffer of the
     // same size for its uploads and readbacks.
-    struct Plane {
+    struct ImagePlane {
         Gpu& gpu;
         water::OceanImage img{};
         VkBuffer buf = VK_NULL_HANDLE;
@@ -114,7 +119,7 @@ namespace {
         void* mapped = nullptr;
         uint32_t n;
 
-        Plane(Gpu& g, uint32_t size): gpu(g), n(size) {
+        ImagePlane(Gpu& g, uint32_t size): gpu(g), n(size) {
             auto& ctx = gpu.ctx;
             img.format = VK_FORMAT_R32G32_SFLOAT;
             img.width = img.height = n;
@@ -166,14 +171,14 @@ namespace {
             });
             img.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        ~Plane() {
+        ~ImagePlane() {
             auto& ctx = gpu.ctx;
             vkDestroyImageView(ctx.device(), img.view, nullptr);
             vmaDestroyImage(ctx.allocator(), img.image, img.alloc);
             vmaDestroyBuffer(ctx.allocator(), buf, bufAlloc);
         }
-        Plane(const Plane&) = delete;
-        Plane& operator=(const Plane&) = delete;
+        ImagePlane(const ImagePlane&) = delete;
+        ImagePlane& operator=(const ImagePlane&) = delete;
 
         VkBufferImageCopy region() const {
             VkBufferImageCopy r{};
@@ -192,11 +197,11 @@ namespace {
             barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         }
-        void recordReadback(VkCommandBuffer cb) {
+        void recordReadback(VkCommandBuffer cb, const water::OceanImage* source = nullptr) const {
             barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             const auto r = region();
-            vkCmdCopyImageToBuffer(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &r);
+            vkCmdCopyImageToBuffer(cb, source ? source->image : img.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &r);
             barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         }
@@ -210,7 +215,7 @@ namespace {
 
     // The transform of `in` through one path. The planes are reused call to
     // call: an IFFT writes a descriptor set once per image pair and caps them.
-    std::vector<float> transform(Gpu& gpu, water::IFFT& fft, water::IFFT::Path path, Plane& a, Plane& scratch,
+    std::vector<float> transform(Gpu& gpu, water::IFFT& fft, water::IFFT::Path path, ImagePlane& a, ImagePlane& scratch,
                                  const std::vector<float>& in) {
         fft.setPath(path);
         gpu.submit([&](VkCommandBuffer cb) {
@@ -264,9 +269,58 @@ namespace {
         return a;
     }
 
+    // Emit the browser test's golden heights and normals from the native
+    // spectrum, evolution and IFFT. The height-field normal is sampled at
+    // the sensor's finite-difference spacing.
+    void exportWebGpuFixture(vulkan::VulkanContext& context) {
+        using namespace oceanparity;
+        auto ocean = DisplacedMesh::create(PlaneGeometry::create(1, 1), MeshBasicMaterial::create());
+        configure(*ocean);
+        Gpu gpu(context);
+        for (unsigned i = 0; i < tile.size(); ++i) {
+            water::PhillipsSpectrum::Settings settings;
+            const float handoff01 = math::TWO_PI / tile[1];
+            const float handoff12 = math::TWO_PI / std::max(DisplacedMesh::kShortWaveHandoff * tile[1],
+                                                          5.f * tile[1] / dimension);
+            settings.textureSize = dimension;
+            settings.tileSize = tile[i];
+            settings.windTheta = ocean->params.windTheta + (i == 1 ? kOceanCascade1RotTheta : 0.f);
+            settings.windSpeed = ocean->params.windSpeed;
+            settings.fetch = ocean->params.fetch;
+            settings.kMin = i == 0 ? 0.f : (i == 1 ? handoff01 : handoff12);
+            settings.kMax = i == 0 ? handoff01 : (i == 1 ? handoff12 : 0.f);
+            settings.smallWaveCutoff = settings.kMax > 0.f ? 0.05f * (math::TWO_PI / settings.kMax)
+                                                          : tile[i] / dimension;
+            water::PhillipsSpectrum spectrum(context, settings);
+            water::DynamicSpectrum evolved(context, spectrum, dimension, tile[i]);
+            water::IFFT fft(context, dimension, 2);
+            ImagePlane readback(gpu, dimension), scratch(gpu, dimension);
+            gpu.submit([&](VkCommandBuffer cb) {
+                spectrum.recordCompute(cb);
+                evolved.recordCompute(cb, simulationTime);
+                auto height = evolved.ht();
+                height.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+                fft.recordApply(cb, height, scratch.img);
+                readback.recordReadback(cb, &height);
+            });
+            auto& field = ocean->heightFields[i];
+            field.dim = dimension;
+            field.tileSize = tile[i];
+            field.data = readback.host();
+        }
+        const float step = DisplacedMesh::lodFinest(tile[1], tile[2]);
+        for (const auto& [x, z]: points) {
+            const float dx = ocean->sampleHeight(x + step, z) - ocean->sampleHeight(x - step, z);
+            const float dz = ocean->sampleHeight(x, z + step) - ocean->sampleHeight(x, z - step);
+            const auto normal = Vector3(-dx, 2.f * step, -dz).normalize();
+            std::printf("            {%+.9ff, %+.9ff, %+.9ff, %+.9ff},\n",
+                        ocean->sampleHeight(x, z), normal.x, normal.y, normal.z);
+        }
+    }
+
 }// namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::unique_ptr<Canvas> canvas;
     GLFWwindow* window = nullptr;
     std::unique_ptr<vulkan::VulkanContext> ctx;
@@ -285,6 +339,13 @@ int main() {
     } catch (const std::exception& e) {
         std::printf("[skip] Vulkan device unavailable: %s\n", e.what());
         return kSkipCode;
+    }
+
+    if (argc == 2 && std::strcmp(argv[1], "--export-webgpu-fixture") == 0) {
+        exportWebGpuFixture(*ctx);
+        ctx.reset();
+        glfwDestroyWindow(window);
+        return 0;
     }
 
     int failures = 0;
@@ -310,7 +371,7 @@ int main() {
             ++compared;
             if (n == 512u) compared512 = true;
             const size_t count = size_t(n) * n;
-            Plane a(gpu, n), scratch(gpu, n);
+            ImagePlane a(gpu, n), scratch(gpu, n);
 
             // delta at (kx, ky): out = (-1)^(x+y) exp(+2 pi i (kx x + ky y) / n)
             const int kx = 3 % int(n), ky = 5 % int(n);
@@ -377,10 +438,10 @@ int main() {
                 for (int i = 0; i < 3; ++i) want[i] = transform(gpu, fft, water::IFFT::Path::Butterfly, a, scratch, in[i]);
 
                 fft.setPath(water::IFFT::Path::Shared);
-                Plane p0(gpu, n), p1(gpu, n), p2(gpu, n);
+                ImagePlane p0(gpu, n), p1(gpu, n), p2(gpu, n);
                 water::OceanImage* imgs[3] = {&p0.img, &p1.img, &p2.img};
                 std::vector<float> got[3];
-                Plane* planes[3] = {&p0, &p1, &p2};
+                ImagePlane* planes[3] = {&p0, &p1, &p2};
                 gpu.submit([&](VkCommandBuffer cb) {
                     for (int i = 0; i < 3; ++i) planes[i]->recordUpload(cb, in[i]);
                 });
@@ -423,10 +484,10 @@ int main() {
                 for (int i = 0; i < kB; ++i) want[i] = transform(gpu, fft, water::IFFT::Path::Butterfly, a, scratch, in[i]);
 
                 fft.setPath(water::IFFT::Path::Shared);
-                std::vector<std::unique_ptr<Plane>> planes;
+                std::vector<std::unique_ptr<ImagePlane>> planes;
                 water::OceanImage* imgs[kB];
                 for (int i = 0; i < kB; ++i) {
-                    planes.push_back(std::make_unique<Plane>(gpu, n));
+                    planes.push_back(std::make_unique<ImagePlane>(gpu, n));
                     imgs[i] = &planes.back()->img;
                 }
                 auto run = [&](uint32_t mask) {
@@ -467,9 +528,9 @@ int main() {
         std::normal_distribution<float> gauss(0.f, 1.f);
         water::IFFT small(*ctx, 128, 8), large(*ctx, 256, 8);
         if (small.sharedSupported() && large.sharedSupported()) {
-            Plane sa(gpu, 128), sb(gpu, 128), ss(gpu, 128), la(gpu, 256), lb(gpu, 256), ls(gpu, 256);
+            ImagePlane sa(gpu, 128), sb(gpu, 128), ss(gpu, 128), la(gpu, 256), lb(gpu, 256), ls(gpu, 256);
             std::vector<float> in[4];
-            Plane* planes[4] = {&sa, &sb, &la, &lb};
+            ImagePlane* planes[4] = {&sa, &sb, &la, &lb};
             for (int i = 0; i < 4; ++i) {
                 in[i].resize(size_t(planes[i]->n) * planes[i]->n * 2);
                 for (auto& f : in[i]) f = gauss(rng);
@@ -477,7 +538,7 @@ int main() {
             std::vector<float> want[4];
             for (int i = 0; i < 4; ++i) {
                 water::IFFT& f = i < 2 ? small : large;
-                Plane& s = i < 2 ? ss : ls;
+                ImagePlane& s = i < 2 ? ss : ls;
                 want[i] = transform(gpu, f, water::IFFT::Path::Butterfly, *planes[i], s, in[i]);
             }
             small.setPath(water::IFFT::Path::Shared);
@@ -517,7 +578,7 @@ int main() {
         Gpu gpu(*ctx);
         water::IFFT fft(*ctx, 64, 2);
         fft.setPath(water::IFFT::Path::Butterfly);
-        Plane p0(gpu, 64), p1(gpu, 64), p2(gpu, 64), s(gpu, 64);
+        ImagePlane p0(gpu, 64), p1(gpu, 64), p2(gpu, 64), s(gpu, 64);
         water::OceanImage* imgs[3] = {&p0.img, &p1.img, &p2.img};
         bool threw = false;
         gpu.submit([&](VkCommandBuffer cb) {

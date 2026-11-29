@@ -8,6 +8,23 @@
 using namespace threepp;
 using namespace threepp::echo;
 
+namespace {
+
+    template<class Work>
+    void runPartitions(std::size_t count, unsigned workers, Work work) {
+        const std::size_t chunk = (count + workers - 1) / workers;
+        std::vector<std::jthread> pool;
+        pool.reserve(workers - 1);
+        for (unsigned i = 1; i < workers; ++i) {
+            const std::size_t begin = std::min(count, i * chunk);
+            const std::size_t end = std::min(count, begin + chunk);
+            if (begin < end) pool.emplace_back(work, i, begin, end);
+        }
+        work(0u, 0u, std::min(count, chunk));
+    }
+
+}// namespace
+
 // ── Water ──────────────────────────────────────────────────────────────────
 
 double WaterProperties::soundSpeed() const {
@@ -121,7 +138,7 @@ namespace {
 
     struct Contribution {
         double u;
-        std::complex<float> amp;// peak amplitude (for labels)
+        float peak;// magnitude of the peak amplitude (for labels)
         std::int32_t id;
         std::uint32_t firstBin;
         std::uint32_t weightsOffset;
@@ -202,133 +219,157 @@ void ImagingSonarSynthesizer::synthesize(const ImagingSonarModel& model, const A
     sensorFromWorld.transpose();
 
     // ── Scatterers -> contributions ──────────────────────────────────────
-    std::vector<Contribution> contrib;
-    std::vector<std::complex<float>> weighted;
-    contrib.reserve(returns.size() * 2);
-    weighted.reserve(returns.size() * 8);
-
-    auto add = [&](double u, double range, std::complex<double> a, std::int32_t id, SonarEchoKind kind) {
-        if (range + hs < r0 || range - hs > r1) return;
-        const double x = (range - r0) / binW;
-        int jlo = static_cast<int>(std::floor(x - hs / binW));
-        int jhi = static_cast<int>(std::floor(x + hs / binW));
-        jlo = std::max(jlo, 0);
-        jhi = std::min(jhi, static_cast<int>(bins) - 1);
-        if (jhi < jlo) return;
-        if (jhi - jlo > 63) {// a response far wider than a bin: keep its core
-            // The core of a range just outside the window is the window's
-            // edge: clamped into [jlo, jhi], the core never leaves it.
-            const int jc = std::clamp(static_cast<int>(std::floor(x)), jlo, jhi);
-            jlo = std::max(jc - 31, jlo);
-            jhi = std::min(jc + 32, jhi);
-        }
-        Contribution ct{};
-        ct.u = u;
-        ct.amp = std::complex<float>(a);
-        ct.id = id;
-        ct.kind = static_cast<std::uint8_t>(kind);
-        ct.firstBin = static_cast<std::uint32_t>(jlo);
-        ct.nbins = static_cast<std::uint16_t>(jhi - jlo + 1);
-        ct.centreBin = static_cast<std::uint16_t>(std::clamp(static_cast<int>(std::floor(x)), jlo, jhi) - jlo);
-        ct.weightsOffset = static_cast<std::uint32_t>(weighted.size());
-        // The matched filter's output averaged over each bin (4 taps), so a
-        // pulse shorter than a bin still lands its energy, wherever in the
-        // bin the scatterer sits.
-        for (int j = jlo; j <= jhi; ++j) {
-            double w = 0.0;
-            for (int s = 0; s < 4; ++s) {
-                const double rc = r0 + (j + (s + 0.5) * 0.25) * binW;
-                w += resp(rc - range);
-            }
-            weighted.emplace_back(std::complex<float>(a * (0.25 * w)));
-        }
-        contrib.push_back(ct);
-    };
-
     const std::size_t rays = std::min(returns.size(), dirs_.size());
     const bool multipath = model.surfaceMultipath && origin.y < model.surfaceY;
     const double ys = model.surfaceY;
     const double incoherent = dbToPower(-std::abs(model.incoherentSurfaceLossDb));
 
-    for (std::size_t i = 0; i < rays; ++i) {
-        const LidarReturn& r = returns[i];
-        if (r.returnNo <= 0 || r.returnKind != 0 || r.hitInstanceId == -2) continue;
+    const unsigned nT = std::max(1u, std::min(threads ? threads : workerCount(16), beams));
+    // Contiguous ray partitions let us concatenate in the original order,
+    // including the direct and multipath terms emitted by each scatterer.
+    struct Scatterers {
+        std::vector<Contribution> contributions;
+        std::vector<std::complex<float>> weights;
+    };
+    std::vector<Scatterers> partitions(nT);
+    runPartitions(rays, nT, [&](unsigned part, std::size_t begin, std::size_t end) {
+        auto& [contrib, weighted] = partitions[part];
+        contrib.reserve((end - begin) * 2);
+        weighted.reserve((end - begin) * 8);
+        auto add = [&](double u, double range, std::complex<double> a, std::int32_t id, SonarEchoKind kind) {
+            if (range + hs < r0 || range - hs > r1) return;
+            const double x = (range - r0) / binW;
+            int jlo = static_cast<int>(std::floor(x - hs / binW));
+            int jhi = static_cast<int>(std::floor(x + hs / binW));
+            jlo = std::max(jlo, 0);
+            jhi = std::min(jhi, static_cast<int>(bins) - 1);
+            if (jhi < jlo) return;
+            if (jhi - jlo > 63) {// a response far wider than a bin: keep its core
+                // The core of a range just outside the window is the window's
+                // edge: clamped into [jlo, jhi], the core never leaves it.
+                const int jc = std::clamp(static_cast<int>(std::floor(x)), jlo, jhi);
+                jlo = std::max(jc - 31, jlo);
+                jhi = std::min(jc + 32, jhi);
+            }
+            Contribution ct{};
+            ct.u = u;
+            ct.peak = std::abs(std::complex<float>(a));
+            ct.id = id;
+            ct.kind = static_cast<std::uint8_t>(kind);
+            ct.firstBin = static_cast<std::uint32_t>(jlo);
+            ct.nbins = static_cast<std::uint16_t>(jhi - jlo + 1);
+            ct.centreBin = static_cast<std::uint16_t>(std::clamp(static_cast<int>(std::floor(x)), jlo, jhi) - jlo);
+            ct.weightsOffset = static_cast<std::uint32_t>(weighted.size());
+            // The matched filter's output averaged over each bin (4 taps), so a
+            // pulse shorter than a bin still lands its energy, wherever in the
+            // bin the scatterer sits.
+            for (int j = jlo; j <= jhi; ++j) {
+                double w = 0.0;
+                for (int s = 0; s < 4; ++s) {
+                    const double rc = r0 + (j + (s + 0.5) * 0.25) * binW;
+                    w += resp(rc - range);
+                }
+                weighted.emplace_back(std::complex<float>(a * (0.25 * w)));
+            }
+            contrib.push_back(ct);
+        };
 
-        Vector3 dW = r.position;
-        dW.sub(origin);
-        const double R = dW.length();
-        if (R < r0 || R > r1 + hs || R < 1e-4) continue;
-        dW.multiplyScalar(static_cast<float>(1.0 / R));
+        for (std::size_t i = begin; i < end; ++i) {
+            const LidarReturn& r = returns[i];
+            if (r.returnNo <= 0 || r.returnKind != 0 || r.hitInstanceId == -2) continue;
 
-        Vector3 dS = dW;
-        dS.applyMatrix3(sensorFromWorld);
-        const double u = dS.x;
-        const double gv = vPattern_(dS.y);
+            Vector3 dW = r.position;
+            dW.sub(origin);
+            const double R = dW.length();
+            if (R < r0 || R > r1 + hs || R < 1e-4) continue;
+            dW.multiplyScalar(static_cast<float>(1.0 / R));
 
-        const AcousticMaterial& mat = materials.of(r.hitInstanceId);
-        double cosT = 1.0;
-        if (r.normal.lengthSq() > 0.f) cosT = std::abs(static_cast<double>(r.normal.dot(dW)));
-        const double sig0 = mat.sigma0(cosT);
-        if (!(sig0 > 0.0)) continue;
+            Vector3 dS = dW;
+            dS.applyMatrix3(sensorFromWorld);
+            const double u = dS.x;
+            const double gv = vPattern_(dS.y);
 
-        const double ey = dirs_[i].y;
-        const double dOmega = columnWidth_ * dEl * std::sqrt(std::max(0.0, 1.0 - ey * ey));
-        const double dA = R * R * dOmega / std::max(cosT, 0.03);
+            const AcousticMaterial& mat = materials.of(r.hitInstanceId);
+            double cosT = 1.0;
+            if (r.normal.lengthSq() > 0.f) cosT = std::abs(static_cast<double>(r.normal.dot(dW)));
+            const double sig0 = mat.sigma0(cosT);
+            if (!(sig0 > 0.0)) continue;
 
-        const double I = SL * std::pow(R, -4.0) * std::pow(10.0, -0.2 * alpha * R) * sig0 * dA;
-        // Each ray is its own scatterer: rays sharing a phase cell would add
-        // coherently and their energy would grow with the ray density.
-        const double phase0 = scattererPhase(r.position, cellSize, combineKeys(model.seed, i));
-        add(u, R, phasor(std::sqrt(I) * gv * gv, 2.0 * k * R + phase0), r.hitInstanceId, SonarEchoKind::Direct);
+            const double ey = dirs_[i].y;
+            const double dOmega = columnWidth_ * dEl * std::sqrt(std::max(0.0, 1.0 - ey * ey));
+            const double dA = R * R * dOmega / std::max(cosT, 0.03);
 
-        if (!multipath || r.position.y >= ys) continue;
+            const double I = SL * std::pow(R, -4.0) * std::pow(10.0, -0.2 * alpha * R) * sig0 * dA;
+            // Each ray is its own scatterer: rays sharing a phase cell would add
+            // coherently and their energy would grow with the ray density.
+            const double phase0 = scattererPhase(r.position, cellSize, combineKeys(model.seed, i));
+            add(u, R, phasor(std::sqrt(I) * gv * gv, 2.0 * k * R + phase0), r.hitInstanceId, SonarEchoKind::Direct);
 
-        // ── The sea surface as a mirror: the image of the transducer ────
-        Vector3 oi = origin;
-        oi.y = static_cast<float>(2.0 * ys - origin.y);
-        Vector3 toP = r.position;
-        toP.sub(oi);
-        const double rs = toP.length();
-        const double t = (ys - oi.y) / (static_cast<double>(r.position.y) - oi.y);
-        Vector3 s = toP;
-        s.multiplyScalar(static_cast<float>(t)).add(oi);// the specular point
-        Vector3 leg = s;
-        leg.sub(origin);
-        const double ls = leg.length();
-        if (ls < 1e-4 || rs < 1e-4) continue;
-        leg.multiplyScalar(static_cast<float>(1.0 / ls));
-        Vector3 legS = leg;
-        legS.applyMatrix3(sensorFromWorld);
-        const double us = legS.x;
-        const double gvs = vPattern_(legS.y);
-        if (gvs == 0.0) continue;
+            if (!multipath || r.position.y >= ys) continue;
 
-        // Rayleigh roughness: the coherent bounce dies as k sigma sin(psi) grows.
-        const double sinPsi = (ys - origin.y) / ls;
-        const double kss = k * model.surfaceRmsHeight * sinPsi;
-        const double rho = std::exp(-2.0 * kss * kss);
-        const double incPart = std::sqrt((1.0 - rho * rho) * incoherent);
-        const double incPhase = 2.0 * kPi * unitFromKey(combineKeys(combineKeys(pingKey, i), 0x5EAULL));
-        const std::complex<double> gamma = -rho + phasor(incPart, incPhase);
+            // ── The sea surface as a mirror: the image of the transducer ────
+            Vector3 oi = origin;
+            oi.y = static_cast<float>(2.0 * ys - origin.y);
+            Vector3 toP = r.position;
+            toP.sub(oi);
+            const double rs = toP.length();
+            const double t = (ys - oi.y) / (static_cast<double>(r.position.y) - oi.y);
+            Vector3 s = toP;
+            s.multiplyScalar(static_cast<float>(t)).add(oi);// the specular point
+            Vector3 leg = s;
+            leg.sub(origin);
+            const double ls = leg.length();
+            if (ls < 1e-4 || rs < 1e-4) continue;
+            leg.multiplyScalar(static_cast<float>(1.0 / ls));
+            Vector3 legS = leg;
+            legS.applyMatrix3(sensorFromWorld);
+            const double us = legS.x;
+            const double gvs = vPattern_(legS.y);
+            if (gvs == 0.0) continue;
 
-        Vector3 inc = r.position;
-        inc.sub(s);
-        inc.normalize();
-        double cosTs = 1.0;
-        if (r.normal.lengthSq() > 0.f) cosTs = std::abs(static_cast<double>(r.normal.dot(inc)));
-        const double sig0s = mat.sigma0(cosTs);
+            // Rayleigh roughness: the coherent bounce dies as k sigma sin(psi) grows.
+            const double sinPsi = (ys - origin.y) / ls;
+            const double kss = k * model.surfaceRmsHeight * sinPsi;
+            const double rho = std::exp(-2.0 * kss * kss);
+            const double incPart = std::sqrt((1.0 - rho * rho) * incoherent);
+            const double incPhase = 2.0 * kPi * unitFromKey(combineKeys(combineKeys(pingKey, i), 0x5EAULL));
+            const std::complex<double> gamma = -rho + phasor(incPart, incPhase);
 
-        // One leg each way: path R + rs, twice (out direct / back via the
-        // surface, and the reverse), received from two directions.
-        const double Lc = R + rs;
-        const double Ic = SL / (R * R * rs * rs) * std::pow(10.0, -0.1 * alpha * Lc) * std::sqrt(sig0 * sig0s) * dA;
-        const std::complex<double> ac = phasor(std::sqrt(Ic) * gv * gvs, k * Lc + phase0) * gamma;
-        add(us, 0.5 * Lc, ac, r.hitInstanceId, SonarEchoKind::Multipath);
-        add(u, 0.5 * Lc, ac, r.hitInstanceId, SonarEchoKind::Multipath);
-        // Both legs via the surface.
-        const double Id = SL * std::pow(rs, -4.0) * std::pow(10.0, -0.2 * alpha * rs) * sig0s * dA;
-        const std::complex<double> ad = phasor(std::sqrt(Id) * gvs * gvs, 2.0 * k * rs + phase0) * gamma * gamma;
-        add(us, rs, ad, r.hitInstanceId, SonarEchoKind::Multipath);
+            Vector3 inc = r.position;
+            inc.sub(s);
+            inc.normalize();
+            double cosTs = 1.0;
+            if (r.normal.lengthSq() > 0.f) cosTs = std::abs(static_cast<double>(r.normal.dot(inc)));
+            const double sig0s = mat.sigma0(cosTs);
+
+            // One leg each way: path R + rs, twice (out direct / back via the
+            // surface, and the reverse), received from two directions.
+            const double Lc = R + rs;
+            const double Ic = SL / (R * R * rs * rs) * std::pow(10.0, -0.1 * alpha * Lc) * std::sqrt(sig0 * sig0s) * dA;
+            const std::complex<double> ac = phasor(std::sqrt(Ic) * gv * gvs, k * Lc + phase0) * gamma;
+            add(us, 0.5 * Lc, ac, r.hitInstanceId, SonarEchoKind::Multipath);
+            add(u, 0.5 * Lc, ac, r.hitInstanceId, SonarEchoKind::Multipath);
+            // Both legs via the surface.
+            const double Id = SL * std::pow(rs, -4.0) * std::pow(10.0, -0.2 * alpha * rs) * sig0s * dA;
+            const std::complex<double> ad = phasor(std::sqrt(Id) * gvs * gvs, 2.0 * k * rs + phase0) * gamma * gamma;
+            add(us, rs, ad, r.hitInstanceId, SonarEchoKind::Multipath);
+        }
+    });
+    auto [contrib, weighted] = std::move(partitions.front());
+    if (nT > 1) {
+        std::size_t contributions = contrib.size(), weights = weighted.size();
+        for (std::size_t i = 1; i < partitions.size(); ++i) {
+            contributions += partitions[i].contributions.size();
+            weights += partitions[i].weights.size();
+        }
+        contrib.reserve(contributions);
+        weighted.reserve(weights);
+        for (std::size_t i = 1; i < partitions.size(); ++i) {
+            auto& part = partitions[i];
+            for (auto& c: part.contributions) c.weightsOffset += static_cast<std::uint32_t>(weighted.size());
+            contrib.insert(contrib.end(), part.contributions.begin(), part.contributions.end());
+            weighted.insert(weighted.end(), part.weights.begin(), part.weights.end());
+        }
     }
 
     // Bucketed by u (a counting sort: stable, so a bucket keeps ray order), so
@@ -390,7 +431,7 @@ void ImagingSonarSynthesizer::synthesize(const ImagingSonarModel& model, const A
                 std::complex<float>* cell = &acc[base + ct.firstBin];
                 const std::complex<float>* wt = &weighted[ct.weightsOffset];
                 for (unsigned j = 0; j < ct.nbins; ++j) cell[j] += w * wt[j];
-                const float a = std::abs(w) * std::abs(ct.amp);
+                const float a = std::abs(w) * ct.peak;
                 const std::size_t lc = base + ct.firstBin + ct.centreBin;
                 if (a > labelAmp[lc]) {
                     labelAmp[lc] = a;
@@ -424,20 +465,9 @@ void ImagingSonarSynthesizer::synthesize(const ImagingSonarModel& model, const A
         }
     };
 
-    const unsigned nT = std::max(1u, std::min(threads ? threads : workerCount(16), beams));
-    if (nT == 1) {
-        work(0, beams);
-        return;
-    }
-    std::vector<std::thread> pool;
-    pool.reserve(nT - 1);
-    const unsigned chunk = (beams + nT - 1) / nT;
-    for (unsigned t = 1; t < nT; ++t) {
-        const unsigned b0 = std::min(beams, t * chunk), b1 = std::min(beams, (t + 1) * chunk);
-        if (b0 < b1) pool.emplace_back(work, b0, b1);
-    }
-    work(0, std::min(beams, chunk));
-    for (auto& th : pool) th.join();
+    runPartitions(beams, nT, [&](unsigned, std::size_t begin, std::size_t end) {
+        work(static_cast<unsigned>(begin), static_cast<unsigned>(end));
+    });
 }
 
 // ── Fan display ────────────────────────────────────────────────────────────

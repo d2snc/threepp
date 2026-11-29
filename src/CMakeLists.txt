@@ -106,6 +106,7 @@ set(publicHeaders
         "threepp/helpers/DepthSensor.hpp"
         "threepp/helpers/EventCameraSensor.hpp"
         "threepp/helpers/LidarModel.hpp"
+        "threepp/helpers/SensorRayTracer.hpp"
         "threepp/helpers/SonarModel.hpp"
         "threepp/helpers/EchoSynthesis.hpp"
         "threepp/helpers/ImagingSonarModel.hpp"
@@ -308,6 +309,7 @@ set(privateHeaders
         "threepp/renderers/common/EnvSunExtract.hpp"
         "threepp/renderers/common/Lights.hpp"
         "threepp/renderers/common/RenderLists.hpp"
+        "threepp/renderers/common/SensorBvh.hpp"
         "threepp/renderers/common/RenderStates.hpp"
         "threepp/renderers/common/RendererCapabilities.hpp"
         "threepp/renderers/common/ShadowConfig.hpp"
@@ -725,6 +727,7 @@ set(sources
         "threepp/renderers/common/Lights.cpp"
         "threepp/renderers/common/WhiteBalance.cpp"
         "threepp/renderers/common/RenderLists.cpp"
+        "threepp/renderers/common/SensorBvh.cpp"
         "threepp/renderers/common/RenderStates.cpp"
         # Pure-CPU BCn encode/decode. Only the Vulkan renderer consumes these,
         # but they have no Vulkan dependency and BC7Encode_test round-trips
@@ -757,6 +760,38 @@ set(sources
         "threepp/renderers/shaders/ShaderLib.cpp"
 
 )
+
+if (THREEPP_WITH_WEBGPU)
+    list(APPEND publicHeaders
+            "threepp/renderers/WebGPURenderer.hpp"
+    )
+    list(APPEND privateHeaders
+            "threepp/renderers/webgpu/WebGPUCommon.hpp"
+            "threepp/renderers/webgpu/WebGPUContext.hpp"
+            "threepp/renderers/webgpu/WebGPUEnvironment.hpp"
+            "threepp/renderers/webgpu/WebGPUFrame.hpp"
+            "threepp/renderers/webgpu/WebGPUOcean.hpp"
+            "threepp/renderers/webgpu/WebGPUPipelines.hpp"
+            "threepp/renderers/webgpu/WebGPURain.hpp"
+            "threepp/renderers/webgpu/WebGPUResources.hpp"
+            "threepp/renderers/webgpu/WebGPUSensors.hpp"
+            "threepp/renderers/webgpu/WebGPUShadows.hpp"
+            "threepp/renderers/webgpu/WebGPUTemporal.hpp"
+            "threepp/renderers/webgpu/WebGPUUniforms.hpp"
+    )
+    list(APPEND sources
+            "threepp/renderers/webgpu/WebGPUContext.cpp"
+            "threepp/renderers/webgpu/WebGPUEnvironment.cpp"
+            "threepp/renderers/webgpu/WebGPUFrame.cpp"
+            "threepp/renderers/webgpu/WebGPUOcean.cpp"
+            "threepp/renderers/webgpu/WebGPUPipelines.cpp"
+            "threepp/renderers/webgpu/WebGPURain.cpp"
+            "threepp/renderers/webgpu/WebGPURenderer.cpp"
+            "threepp/renderers/webgpu/WebGPUResources.cpp"
+            "threepp/renderers/webgpu/WebGPUSensors.cpp"
+            "threepp/renderers/webgpu/WebGPUShadows.cpp"
+    )
+endif ()
 
 if (THREEPP_WITH_USD)
     list(APPEND publicHeaders
@@ -830,6 +865,27 @@ These can be installed on Ubuntu systems via sudo apt install libxinerama-dev li
     endif ()
 endif ()
 
+if (THREEPP_WITH_VULKAN OR THREEPP_WITH_WEBGPU)
+    # Maritime simulation objects and active sensor models are backend-neutral.
+    # Vulkan supplies hardware ray queries; WebGPU supplies the software BVH.
+    list(APPEND publicHeaders
+            "threepp/helpers/ImagingSonar.hpp"
+            "threepp/helpers/MarineRadar.hpp"
+            "threepp/objects/DisplacedMesh.hpp"
+            "threepp/objects/Ocean.hpp"
+            "threepp/extras/marine/VesselWash.hpp"
+            "threepp/extras/marine/UsvRig.hpp"
+    )
+    list(APPEND sources
+            "threepp/helpers/ImagingSonar.cpp"
+            "threepp/helpers/MarineRadar.cpp"
+            "threepp/objects/DisplacedMesh.cpp"
+            "threepp/objects/Ocean.cpp"
+            "threepp/extras/marine/VesselWash.cpp"
+            "threepp/extras/marine/UsvRig.cpp"
+    )
+endif ()
+
 if (THREEPP_WITH_VULKAN)
     list(APPEND publicHeaders
             "threepp/renderers/VulkanRenderer.hpp"
@@ -839,17 +895,9 @@ if (THREEPP_WITH_VULKAN)
             "threepp/renderers/vulkan/ValidationReport.hpp"
             "threepp/helpers/PathTracedLidarSensor.hpp"
             "threepp/helpers/SonarSensor.hpp"
-            "threepp/helpers/ImagingSonar.hpp"
-            "threepp/helpers/MarineRadar.hpp"
             # Depth fusion of a splat scan into a triangle surface: it reads the
             # Vulkan depth AOV, so it lives with the renderer that exports it.
             "threepp/splats/SplatSurface.hpp"
-            # FFT-displaced ocean: the renderer is the only consumer (recognised
-            # via dynamic_cast), so the object types live with it under Vulkan.
-            "threepp/objects/DisplacedMesh.hpp"
-            "threepp/objects/Ocean.hpp"
-            # What a vessel leaves on the ocean's wake field.
-            "threepp/extras/marine/VesselWash.hpp"
     )
     list(APPEND privateHeaders
             "threepp/renderers/vulkan/VulkanContext.hpp"
@@ -919,12 +967,7 @@ if (THREEPP_WITH_VULKAN)
             "threepp/renderers/VulkanRenderer.cpp"
             "threepp/helpers/PathTracedLidarSensor.cpp"
             "threepp/helpers/SonarSensor.cpp"
-            "threepp/helpers/ImagingSonar.cpp"
-            "threepp/helpers/MarineRadar.cpp"
             "threepp/splats/SplatSurface.cpp"
-            "threepp/objects/DisplacedMesh.cpp"
-            "threepp/objects/Ocean.cpp"
-            "threepp/extras/marine/VesselWash.cpp"
             "threepp/renderers/vulkan/VmaImpl.cpp"
             "threepp/renderers/vulkan/VulkanContext.cpp"
             "threepp/renderers/vulkan/VulkanResources.cpp"
@@ -1024,6 +1067,27 @@ list(APPEND sources
 # rebuild, instead of silently keeping the text embedded at configure time.
 list(APPEND sources ${THREEPP_GENERATED_SHADER_HEADERS})
 
+if (THREEPP_WITH_WEBGPU)
+    # The WGSL of the WebGPU backend, embedded the same way: one custom command
+    # per file, so editing a .wgsl re-embeds it on the next build.
+    set(webgpuShaderNames
+            brdf_lut common env_prefilter env_sh frame mesh mipmap ocean_climate ocean_displace ocean_ifft ocean_pack ocean_spectrum
+            ocean_sensor_wake ocean_wake present
+            rain_medium rain_streaks sensor_bvh sky sprite taa_resolve)
+    foreach (shaderName ${webgpuShaderNames})
+        set(wgslIn "${CMAKE_CURRENT_SOURCE_DIR}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl")
+        set(wgslOut "${generatedSourcesDir}/threepp/renderers/webgpu/shaders/${shaderName}.wgsl.hpp")
+        add_custom_command(
+                OUTPUT "${wgslOut}"
+                COMMAND "${CMAKE_COMMAND}" "-DIN=${wgslIn}" "-DOUT=${wgslOut}" "-DNAME=${shaderName}"
+                        -P "${PROJECT_SOURCE_DIR}/cmake/EmbedWgsl.cmake"
+                DEPENDS "${wgslIn}" "${PROJECT_SOURCE_DIR}/cmake/EmbedWgsl.cmake"
+                COMMENT "Embedding WGSL shader ${shaderName}.wgsl"
+                VERBATIM)
+        list(APPEND sources "${wgslOut}")
+    endforeach ()
+endif ()
+
 add_library(threepp ${sources} ${privateHeaders} ${publicHeadersFull})
 add_library(threepp::threepp ALIAS threepp)
 
@@ -1082,6 +1146,24 @@ target_include_directories(threepp BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/external/libwebp"
         "${CMAKE_CURRENT_SOURCE_DIR}/external/libwebp/src"
 )
+
+if (THREEPP_WITH_WEBGPU)
+    # The official Emscripten port supplies webgpu.h, the Dawn-style C++
+    # bindings and the JavaScript glue. It must be present while compiling the
+    # renderer and again on every final executable link.
+    target_compile_definitions(threepp PUBLIC THREEPP_WITH_WEBGPU=1)
+    target_compile_options(threepp PUBLIC "SHELL:--use-port=emdawnwebgpu" -msimd128 -pthread)
+    target_link_options(threepp INTERFACE
+            "SHELL:--use-port=emdawnwebgpu"
+            -msimd128
+            -pthread
+            "SHELL:-sASYNCIFY=1"
+            "SHELL:-sPTHREAD_POOL_SIZE=8"
+            "SHELL:-sALLOW_MEMORY_GROWTH=1"
+            "SHELL:-sINITIAL_MEMORY=536870912"
+            "SHELL:-sMAXIMUM_MEMORY=2147483648"
+    )
+endif ()
 
 if (THREEPP_WITH_AUDIO)
     target_include_directories(threepp

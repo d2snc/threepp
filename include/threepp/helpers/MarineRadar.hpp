@@ -11,7 +11,7 @@
 
 namespace threepp {
 
-    class VulkanRenderer;
+    class SensorRayTracer;
 
     /**
      * A rotating marine radar on the Vulkan renderer's ray tracer.
@@ -60,7 +60,7 @@ namespace threepp {
         // Once per frame, after render(). Returns the number of spokes formed.
         // A new range scale (model.rangeBins, minRange or maxRange) rebuilds
         // first, by itself; the other geometry fields wait for rebuild().
-        unsigned update(VulkanRenderer& renderer);
+        unsigned update(SensorRayTracer& tracer);
 
         [[nodiscard]] const RadarPolarImage& image() const { return image_; }
         [[nodiscard]] const std::vector<RadarSpoke>& lastSpokes() const { return lastSpokes_; }
@@ -71,9 +71,10 @@ namespace threepp {
         [[nodiscard]] float headingDeg() const { return heading_; }
         [[nodiscard]] unsigned raysPerSlot() const { return synth_->raysPerSlot(); }
         [[nodiscard]] const MarineRadarSynthesizer& synthesizer() const { return *synth_; }
-        // Traces taken delivery of since construction, each one a readback
-        // that waits on its fence if the GPU has not finished it.
+        // Traces successfully collected since construction.
         [[nodiscard]] std::uint64_t scansCollected() const { return scansCollected_; }
+        // Spokes the antenna has passed but whose complete kernels are pending.
+        [[nodiscard]] std::uint64_t pendingSpokes() const;
 
     private:
         std::unique_ptr<MarineRadarSynthesizer> synth_;
@@ -100,7 +101,7 @@ namespace threepp {
         float builtMinRange_ = 0.f, builtMaxRange_ = 0.f;
 
         int handle_ = -1;
-        int framesWaiting_ = 0;
+        std::vector<int> obsoleteHandles_;
         std::uint64_t scansCollected_ = 0;
         std::int64_t pendingFirst_ = 0;
         unsigned pendingCount_ = 0;
@@ -118,8 +119,8 @@ namespace threepp {
         [[nodiscard]] double turnOffsetAt(double t) const;
         [[nodiscard]] double turnsNow() const;
         [[nodiscard]] std::int64_t slotNow() const;
-        void collect(VulkanRenderer& renderer);
-        void fire(VulkanRenderer& renderer, std::int64_t upTo);
+        void collect(SensorRayTracer& tracer);
+        void fire(SensorRayTracer& tracer, std::int64_t upTo);
     };
 
 }// namespace threepp

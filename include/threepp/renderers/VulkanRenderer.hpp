@@ -21,6 +21,7 @@
 #include "threepp/cameras/LensDistortion.hpp"
 #include "threepp/canvas/Canvas.hpp"
 #include "threepp/helpers/LidarTypes.hpp"
+#include "threepp/helpers/SensorRayTracer.hpp"
 #include "threepp/math/Vector3.hpp"
 #include "threepp/renderers/Renderer.hpp"
 
@@ -41,7 +42,7 @@ namespace threepp {
     class Mesh;
     class ParticleField;
 
-    class VulkanRenderer: public Renderer {
+    class VulkanRenderer: public Renderer, public SensorRayTracer {
 
     public:
         explicit VulkanRenderer(Canvas& canvas);
@@ -360,7 +361,7 @@ namespace threepp {
         // effect on the next render. instanceId is clamped to [0, 2^31-1] (the
         // lidar reports the same id as int32), classId clamped to [0, 255]. Keyed by Object3D::id, so calling before the
         // object is added to the scene is fine.
-        void setObjectInstanceId(const Object3D& obj, uint32_t instanceId);
+        void setObjectInstanceId(const Object3D& obj, uint32_t instanceId) override;
         void setObjectClassId(const Object3D& obj, uint32_t classId);
 
         // ── An emissive that glows but is not a light ─────────────────────
@@ -1815,7 +1816,7 @@ namespace threepp {
         void scanLidar(const std::vector<LidarBeam>& beams,
                        std::vector<LidarReturn>& results,
                        const LidarParams& params = {},
-                       std::vector<LidarReturn>* cleanResults = nullptr);
+                       std::vector<LidarReturn>* cleanResults = nullptr) override;
 
         // The same scan, PIPELINED — fire on one frame, take delivery on a
         // later one. Use this from a frame loop; scanLidar() above is for a
@@ -1841,17 +1842,17 @@ namespace threepp {
         // returns kNoLidarScan and the caller retries next frame. On a
         // non-Vulkan renderer there is no equivalent, which is why LidarSensor
         // keeps the synchronous path for raster backends.
-        static constexpr int kNoLidarScan = -1;
+        static constexpr int kNoLidarScan = SensorRayTracer::kNoScan;
         [[nodiscard]] int scanLidarBegin(const std::vector<LidarBeam>& beams,
-                                         const LidarParams& params = {});
-        // Whether that dispatch has finished. A fence poll, never a wait;
-        // false for a handle that is not outstanding.
-        [[nodiscard]] bool scanLidarReady(int handle) const;
+                                         const LidarParams& params = {}) override;
+        // Whether a non-negative scan handle has settled. A fence poll,
+        // never a wait. A reclaimed handle settles without results.
+        [[nodiscard]] bool scanLidarReady(int handle) const override;
         // Take delivery, waiting if it somehow has not finished. False when the
         // handle is not outstanding, in which case `results` is left empty.
         // `cleanResults` takes the paired clean leg, as in scanLidar above.
         bool scanLidarCollect(int handle, std::vector<LidarReturn>& results,
-                              std::vector<LidarReturn>* cleanResults = nullptr);
+                              std::vector<LidarReturn>* cleanResults = nullptr) override;
 
         // ── Path trace of the current view ──────────────────────────────────
         // A progressive path trace over the scene the frame renders — the

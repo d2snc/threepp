@@ -97,6 +97,15 @@
         "VCPKG_MANIFEST_FEATURES": "physx"
       }
     },
+    {
+      "name": "wasm-webgpu",
+      "inherits": "wasm",
+      "displayName": "Emscripten / WebGPU",
+      "description": "Browser WebGPU build through Emdawnwebgpu. Requires an activated emsdk 5.0.6.",
+      "cacheVariables": {
+        "THREEPP_WITH_WEBGPU": "ON"
+      }
+    },
 
     {
       "name": "ci-base",
@@ -223,6 +232,14 @@
       "displayName": "CI: Emscripten / WebGL2"
     },
     {
+      "name": "ci-wasm-webgpu",
+      "inherits": [
+        "wasm-webgpu",
+        "ci-base"
+      ],
+      "displayName": "CI: Emscripten / WebGPU"
+    },
+    {
       "name": "ci-python",
       "inherits": [
         "python",
@@ -288,6 +305,11 @@
       "configurePreset": "wasm-physx",
       "configuration": "Release"
     },
+    {
+      "name": "wasm-webgpu",
+      "configurePreset": "wasm-webgpu",
+      "configuration": "Release"
+    },
 
     {
       "name": "ci-linux-asan",
@@ -341,6 +363,11 @@
     {
       "name": "ci-wasm",
       "configurePreset": "ci-wasm",
+      "configuration": "Release"
+    },
+    {
+      "name": "ci-wasm-webgpu",
+      "configurePreset": "ci-wasm-webgpu",
       "configuration": "Release"
     },
     {

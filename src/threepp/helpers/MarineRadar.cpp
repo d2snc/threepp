@@ -1,7 +1,7 @@
 #include "threepp/helpers/MarineRadar.hpp"
+#include "threepp/helpers/SensorRayTracer.hpp"
 
 #include "threepp/math/Matrix4.hpp"
-#include "threepp/renderers/VulkanRenderer.hpp"
 
 #include <cmath>
 
@@ -46,8 +46,8 @@ void MarineRadar::rebuild() {
     ringHeading_.assign(spokes, 0.f);
     ringExtent_.assign(spokes, 0u);
     started_ = false;
-    // A slot in flight was traced for the old geometry: it is dropped, never
-    // folded into the new ring (the renderer reclaims its scan slot).
+    // Drain the old scan when it settles, without folding it into the new ring.
+    if (handle_ >= 0) obsoleteHandles_.push_back(handle_);
     handle_ = -1;
     lastSpokes_.clear();
     builtRangeBins_ = model.rangeBins;
@@ -78,7 +78,12 @@ float MarineRadar::antennaBearingDeg() const {
     return static_cast<float>(360.0 * (turns - std::floor(turns)));
 }
 
-unsigned MarineRadar::update(VulkanRenderer& renderer) {
+std::uint64_t MarineRadar::pendingSpokes() const {
+    const auto pending = slotNow() - nextSpoke_ + 1;
+    return started_ && pending > 0 ? static_cast<std::uint64_t>(pending) : 0u;
+}
+
+unsigned MarineRadar::update(SensorRayTracer& tracer) {
     // The ring and the picture are laid out by the range scale: a new one
     // (an operator's range switch) rebuilds them before anything is folded.
     // The raw fields are compared, not the image's clamped ones, which a
@@ -102,9 +107,8 @@ unsigned MarineRadar::update(VulkanRenderer& renderer) {
     if (!started_ || rewound) {
         // First call, or the clock went back (by any amount: an episode
         // reset): start the sweep here. The picture is of a time that has
-        // not happened yet, so it goes too. A trace in flight is of the old
-        // timeline: it is dropped as rebuild() drops one, not read back,
-        // which would wait on its fence for rows that are traced again.
+        // not happened yet, so it goes too. Drain any old scan separately.
+        if (handle_ >= 0) obsoleteHandles_.push_back(handle_);
         handle_ = -1;
         if (started_) image_.reset(image_.spokes, image_.bins, image_.minRange, image_.maxRange);
         started_ = true;
@@ -113,7 +117,12 @@ unsigned MarineRadar::update(VulkanRenderer& renderer) {
         tracedUpTo_ = nextFire_;
     }
 
-    if (handle_ >= 0 && (renderer.scanLidarReady(handle_) || ++framesWaiting_ > 3)) collect(renderer);
+    std::erase_if(obsoleteHandles_, [&](int handle) {
+        if (!tracer.scanLidarReady(handle)) return false;
+        tracer.scanLidarCollect(handle, returns_);
+        return true;
+    });
+    if (handle_ >= 0 && tracer.scanLidarReady(handle_)) collect(tracer);
 
     // A stall of more than a revolution: drop what can no longer be shown.
     if (now - nextSpoke_ > static_cast<std::int64_t>(spokes)) {
@@ -154,11 +163,11 @@ unsigned MarineRadar::update(VulkanRenderer& renderer) {
         ++nextSpoke_;
     }
 
-    if (handle_ < 0) fire(renderer, now + K + 1);
+    if (handle_ < 0) fire(tracer, now + K + 1);
     return static_cast<unsigned>(lastSpokes_.size());
 }
 
-void MarineRadar::fire(VulkanRenderer& renderer, std::int64_t upTo) {
+void MarineRadar::fire(SensorRayTracer& tracer, std::int64_t upTo) {
     if (upTo <= nextFire_) return;
     const auto count = static_cast<unsigned>(std::min<std::int64_t>(upTo - nextFire_, std::max(1u, maxSlotsPerBatch)));
 
@@ -199,23 +208,24 @@ void MarineRadar::fire(VulkanRenderer& renderer, std::int64_t upTo) {
     params.minRange = std::max(0.001f, model.housingRange);// the blind zone is the synthesizer's
     params.maxRange = model.maxRange + static_cast<float>(resp.halfSpan());
 
-    handle_ = renderer.scanLidarBegin(beams_, params);
+    handle_ = tracer.scanLidarBegin(beams_, params);
     if (handle_ >= 0) {
         pendingFirst_ = nextFire_;
         pendingCount_ = count;
         nextFire_ += count;
-        framesWaiting_ = 0;
     }
 }
 
-void MarineRadar::collect(VulkanRenderer& renderer) {
+void MarineRadar::collect(SensorRayTracer& tracer) {
     const int h = handle_;
     handle_ = -1;
-    ++scansCollected_;
     returns_.clear();
-    if (!renderer.scanLidarCollect(h, returns_)) return;
     const unsigned per = synth_->raysPerSlot();
-    if (returns_.size() < static_cast<std::size_t>(per) * pendingCount_) return;
+    if (!tracer.scanLidarCollect(h, returns_) || returns_.size() < static_cast<std::size_t>(per) * pendingCount_) {
+        nextFire_ = pendingFirst_;
+        return;
+    }
+    ++scansCollected_;
     const unsigned spokes = image_.spokes;
     const auto bins = static_cast<std::size_t>(image_.bins);
     // The rain is where it was when the scene was traced. No weather at all

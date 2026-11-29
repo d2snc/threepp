@@ -14,6 +14,11 @@
 #include "threepp/helpers/MarineRadarModel.hpp"
 #include "threepp/scenes/Weather.hpp"
 
+#ifdef THREEPP_WITH_VULKAN
+#include "threepp/helpers/MarineRadar.hpp"
+#include "threepp/helpers/SensorRayTracer.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -79,6 +84,43 @@ namespace {
     }
 
 }// namespace
+
+#ifdef THREEPP_WITH_VULKAN
+TEST_CASE("MarineRadar retains its scan while the tracer is busy") {
+    struct DeferredTracer final: SensorRayTracer {
+        bool ready = false;
+        int starts = 0, collections = 0;
+        std::size_t rays = 0;
+
+        void scanLidar(const std::vector<LidarBeam>&, std::vector<LidarReturn>&, const LidarParams&,
+                       std::vector<LidarReturn>*) override {}
+        int scanLidarBegin(const std::vector<LidarBeam>& beams, const LidarParams&) override {
+            rays = beams.size();
+            return ++starts;
+        }
+        bool scanLidarReady(int) const override { return ready; }
+        bool scanLidarCollect(int, std::vector<LidarReturn>& out, std::vector<LidarReturn>*) override {
+            ++collections;
+            out.resize(rays);
+            return ready;
+        }
+        void setObjectInstanceId(const Object3D&, std::uint32_t) override {}
+    } tracer;
+
+    MarineRadarModel model;
+    model.spokes = 64;
+    model.rangeBins = 64;
+    MarineRadar radar(model);
+    radar.setSimTime(1.0);
+    for (int frame = 0; frame < 10; ++frame) radar.update(tracer);
+    CHECK(tracer.starts == 1);
+    CHECK(tracer.collections == 0);
+    tracer.ready = true;
+    radar.update(tracer);
+    CHECK(tracer.collections == 1);
+    CHECK(radar.scansCollected() == 1);
+}
+#endif
 
 TEST_CASE("ArrayPattern: the beamwidth it was asked for, and the taper's sidelobes") {
     const echo::ArrayPattern uni(1.0, echo::Taper::Uniform, 0.2);
@@ -192,8 +234,9 @@ TEST_CASE("ImagingSonar: the frame is a pure function of its inputs") {
     auto model = quietSonar();
     model.noiseSpectrumLevelDb = 45.f;
     model.volumeBackscatterDb = -70.f;
+    model.surfaceMultipath = true;
     const ImagingSonarSynthesizer syn(model);
-    const Vector3 origin(0, 0, 0);
+    const Vector3 origin(0, -1, 0);
     const auto returns = targetColumn(syn, origin, -8.f, 4.f, 7.5f, 3);
 
     SonarFrame a, b, c;
@@ -202,6 +245,7 @@ TEST_CASE("ImagingSonar: the frame is a pure function of its inputs") {
     syn.synthesize(model, AcousticMaterials{}, returns, origin, Matrix3{}, 43, c, 4);
     CHECK(a.levelDb == b.levelDb);
     CHECK(a.label == b.label);
+    CHECK(a.labelKind == b.labelKind);
     CHECK(a.levelDb != c.levelDb);// another ping, other noise
 }
 

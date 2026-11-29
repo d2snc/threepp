@@ -5,6 +5,7 @@ add_subdirectory(gl)
 # BCnDecode — pins the palette weights / P-bit / anchor conventions the two
 # sides must agree on.
 add_test_executable(BC7Encode_test)
+add_test_executable(SensorBvh_test)
 
 # Canvas manual placement, pre-window paths only: a requested position()
 # surfaces through the getter, and setPosition() before the window exists
@@ -306,6 +307,8 @@ if (THREEPP_WITH_VULKAN AND THREEPP_WITH_GLFW)
     # marine::VesselWash (what a vessel leaves on the ocean's wake field)
     # against the numbers of the Python class it is a port of. No device needed.
     add_test_executable(VesselWash_test)
+    add_test_executable(UsvRig_test)
+    target_compile_definitions(UsvRig_test PRIVATE PROJECT_FOLDER="${PROJECT_SOURCE_DIR}")
 
     # RenderGraph barrier planning; CPU only (no device needed).
     add_test_executable(RenderGraph_test)

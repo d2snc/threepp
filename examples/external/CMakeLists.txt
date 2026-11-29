@@ -21,3 +21,12 @@ if (THREEPP_WITH_VULKAN)
     # the macro at all — a link edge to a UI helper deciding which backends a
     # binary supports. The threepp target states it PUBLIC itself now.
 endif()
+
+if (THREEPP_WITH_WEBGPU)
+    # The WebGPU renderer backend, for ImguiContext's WebGPU branch. Its objects
+    # join pthread links (the WebGPU pages), which wasm-ld only accepts from
+    # objects compiled with atomics and bulk memory; the Emdawnwebgpu port
+    # supplies webgpu.h and webgpu_cpp.h.
+    target_sources(imgui PRIVATE "imgui/imgui_impl_wgpu.cpp")
+    target_compile_options(imgui PRIVATE "SHELL:--use-port=emdawnwebgpu" -pthread)
+endif()

@@ -1,0 +1,20 @@
+{
+  "schema": "threepp.usv-web-assets/1",
+  "files": {
+    "geodata/aalesund/buildings.json": "b5cb2de49eaef358f6be384146fba6c35b01d595c8f74ab0c86e63ac54e5e525",
+    "geodata/aalesund/heights.f32": "32ed3be2ae883ac05635d7c990b8bf2268206531d96db4448c49ed3c7190dd39",
+    "geodata/aalesund/landuse.json": "244508f98a5101aa72f23a9c37dc87610f62bbb5602c00e978d16ae05a7caa89",
+    "geodata/aalesund/region.json": "b8a804a896cedff58e04dfcf6682420c62192d47560be412a826009eb24a610b",
+    "geodata/aalesund/roads.json": "bd65565a3155ad4f68fc3323af5cdbdf571ac8e454174205389050f34fc2a6e6",
+    "geodata/aalesund/texture.png": "52f8412cfda8ac33bbc0eb8a01588268dfbf2acdcd1ca8568e64d4c3d696b19e",
+    "python/examples/usv/mariner.glb": "1885870d17b67bdf75db71a2af294d60d2426d6638d21f1668a9bcfff8bc2937",
+    "python/examples/usv/mariner_hydro.json": "1bcce61c96457a02a208ff7ac3df74dc421efe21a41ffa43215e336fa900e3c6",
+    "python/examples/usv/mariner_spec.json": "433d5d442e13487edc5fabd88922f26d35d1791e597b46884fdfd8694a9754ec",
+    "python/examples/usv/otter.glb": "a94433ac4061453c37c0537fc81f74e53baa0796850cd511cc803b44bf1346bc",
+    "python/examples/usv/otter_hydro.json": "c6e874c4f5cd02126602cdfb44ea6a97e35cb63b28fe236d829c137de3def553",
+    "python/examples/usv/otter_spec.json": "7e66978aa8621e3f02accea89040a112df369560ca897283cacfbadd33671cb8",
+    "python/examples/usv/otterx.glb": "ea7fc6946b7982e0b57ec0f9ba9b4c221695f18e3cf571fc0cd9439184cc0e92",
+    "python/examples/usv/otterx_hydro.json": "bf343f263f0d9600b5a528a780ebd6be03349c60adf478aa650ce36da3a13d07",
+    "python/examples/usv/otterx_spec.json": "b9a7a9d377f023c2e6dce937d82dd6cbe668576ecdc7972db12b181e0caa1e94"
+  }
+}

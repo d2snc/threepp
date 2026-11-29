@@ -546,13 +546,14 @@ struct Canvas::Impl {
         // ignores the move (the protocol has no client-side positioning) and
         // GLFW says so through the error callback.
         const bool manualPos = params_.position_.has_value() && !borderless;
-        const bool deferShow = params_.headless_ || api == GraphicsAPI::Vulkan;
+        const bool deferShow = params_.headless_ || api == GraphicsAPI::Vulkan || api == GraphicsAPI::WebGPU;
         glfwWindowHint(GLFW_VISIBLE, (deferShow || borderless || manualPos) ? GLFW_FALSE : GLFW_TRUE);
 #else
-        // Browser: OpenGL (WebGL2) needs GLFW to create the WebGL context.
-        // Suppressing it left GLctx undefined and crashed the GL renderer on
-        // startup.
-        glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_ES_API);
+        // Browser: OpenGL (WebGL2) needs GLFW to create the WebGL context;
+        // WebGPU instead binds the existing HTML canvas directly and must not
+        // create a second GL context behind it.
+        glfwWindowHint(GLFW_CLIENT_API,
+                       api == GraphicsAPI::WebGPU ? GLFW_NO_API : GLFW_OPENGL_ES_API);
 #endif
 
         if (params_.antialiasing_ > 0) {
@@ -570,7 +571,8 @@ struct Canvas::Impl {
             // silently broke every window created afterwards.
             throw std::runtime_error(
                     "Canvas: glfwCreateWindow failed for '" + params_.title_ + "' (requested " +
-                    (api == GraphicsAPI::Vulkan ? "Vulkan" : "OpenGL") + ")");
+                    (api == GraphicsAPI::Vulkan ? "Vulkan" :
+                     api == GraphicsAPI::WebGPU ? "WebGPU" : "OpenGL") + ")");
         }
 
         // NOTE, because it is the root of a crash that took a while to find:
