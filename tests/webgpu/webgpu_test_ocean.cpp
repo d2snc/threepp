@@ -3,6 +3,7 @@
 // mirror the same spatial fields into DisplacedMesh::sampleHeight().
 
 #include "WebGPUTestPage.hpp"
+#include "../renderers/OceanGpuParity.hpp"
 
 #include "threepp/cameras/PerspectiveCamera.hpp"
 #include "threepp/canvas/Canvas.hpp"
@@ -20,6 +21,35 @@
 
 using namespace threepp;
 using namespace webgputest;
+
+namespace {
+
+    void checkVulkanParity(WebGPURenderer& renderer, const DisplacedMesh& ocean, Report& report) {
+        std::vector<LidarBeam> beams;
+        for (const auto& [x, z]: oceanparity::points) beams.push_back({{x, 2.f, z}, {0.f, -1.f, 0.f}});
+        std::vector<LidarReturn> hits;
+        renderer.scanLidar(beams, hits);
+        report.check(hits.size() == beams.size(), "all reference rays returned");
+        if (hits.size() != beams.size()) return;
+        float worstHeight = 0.f;
+        float worstNormal = 0.f;
+        bool allHit = true;
+        for (std::size_t i = 0; i < hits.size(); ++i) {
+            const auto& [x, z] = oceanparity::points[i];
+            const auto& [height, nx, ny, nz] = oceanparity::vulkan[i];
+            const auto& hit = hits[i];
+            allHit = allHit && hit.hitInstanceId == 42;
+            worstHeight = std::max({worstHeight, std::abs(ocean.sampleHeight(x, z) - height),
+                                   std::abs(hit.position.y - height)});
+            worstNormal = std::max(worstNormal, hit.normal.distanceTo(Vector3(nx, ny, nz)));
+        }
+        report.check(allHit && worstHeight < 0.002f,
+                     "maximum Vulkan/WebGPU FFT height error " + std::to_string(worstHeight) + " m");
+        report.check(allHit && worstNormal < 1e-3f,
+                     "maximum Vulkan/WebGPU sea normal error " + std::to_string(worstNormal));
+    }
+
+}// namespace
 
 int main() {
     Canvas canvas(Canvas::Parameters{}.title("webgpu_test_ocean").size(320, 240));
@@ -49,14 +79,7 @@ int main() {
     auto ocean = DisplacedMesh::create(geometry, material);
     ocean->gridWidth = ocean->gridDepth = 65;
     ocean->warp.halfRange = 10.f;
-    ocean->params.tileSize0 = 64.f;
-    ocean->params.tileSize1 = 16.f;
-    ocean->params.tileSize2 = 4.f;
-    ocean->params.textureSize0 = ocean->params.textureSize1 = ocean->params.textureSize2 = 64;
-    ocean->params.windSpeed = 9.6f;
-    ocean->params.windTheta = 0.5f;
-    ocean->params.fetch = 8000.f;
-    ocean->params.choppiness = 0.6f;
+    oceanparity::configure(*ocean);
     ocean->wakeField.resolution = 64;
     ocean->wakeField.patches = 1;
     ocean->wakeField.rippleResolution = 64;
@@ -65,6 +88,7 @@ int main() {
     ocean->wakePatches[0].size = 20.f;
     ocean->wakePatches[0].rippleSize = 20.f;
     scene.add(ocean);
+    renderer.setObjectInstanceId(*ocean, 42);
 
     PerspectiveCamera camera(50, canvas.aspect(), 0.1f, 100.f);
     camera.position.set(12, 9, 13);
@@ -74,7 +98,7 @@ int main() {
     static_cast<void>(ocean->sampleHeight(0.f, 0.f));
     Report report;
     int frame = 0;
-    float heightAtZero = 0.f;
+    float baselineHeight = 0.f;
     Rgb wakeBaseline;
     Pixels wakeBaselinePixels;
     bool done = false;
@@ -91,7 +115,7 @@ int main() {
             source.aeration = 0.8f;
             ocean->addWakeSource(source);
         }
-        renderer.setSimTime(frame <= 20 ? 0.0 : double(frame - 20) / 30.0);
+        renderer.setSimTime(oceanparity::simulationTime + std::max(frame - 20, 0) / 30.0);
         renderer.render(scene, camera);
 
         if (frame == 20) {
@@ -107,7 +131,8 @@ int main() {
                             field.disp.size() == 64u * 64u * 2u;
             }
             report.check(allFields, "all three 64x64 height and displacement mirrors are populated");
-            heightAtZero = ocean->sampleHeight(1.3f, -0.7f);
+            checkVulkanParity(renderer, *ocean, report);
+            baselineHeight = ocean->sampleHeight(1.3f, -0.7f);
             float amplitude = 0.f;
             for (int z = -4; z <= 4; ++z) {
                 for (int x = -4; x <= 4; ++x) {
@@ -127,8 +152,8 @@ int main() {
             }
         } else if (frame == 44) {
             const float moved = ocean->sampleHeight(1.3f, -0.7f);
-            report.check(std::isfinite(moved) && std::abs(moved - heightAtZero) > 1e-3f,
-                         "the evolved field differs from t=0 by " + std::to_string(std::abs(moved - heightAtZero)) + " m");
+            report.check(std::isfinite(moved) && std::abs(moved - baselineHeight) > 1e-3f,
+                         "the evolved field differs from the baseline by " + std::to_string(std::abs(moved - baselineHeight)) + " m");
             const Pixels pixels{renderer.readRGBPixels(), 320, 240};
             if (pixels.valid() && wakeBaselinePixels.valid()) {
                 const auto wakePixel = pixels.at(160, 150);
