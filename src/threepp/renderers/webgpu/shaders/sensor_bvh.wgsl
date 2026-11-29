@@ -310,6 +310,17 @@ fn oceanHit(ray: Ray, maximum: f32) -> vec4f {
             count += 2u;
         }
     }
+    // Long grazing paths may use the subdivision budget before reaching a
+    // crossing. If the remaining intervals still contain a sign change,
+    // preserve a water return instead of exposing geometry below the sea.
+    while (count > 0u) {
+        count--;
+        let segment = remaining[count];
+        let a = surfaceResidual(ray, segment.x) > 0.0;
+        if (a != (surfaceResidual(ray, segment.y) > 0.0)) {
+            return oceanNormalAt(ray, refineOceanHit(ray, segment.x, segment.y, a));
+        }
+    }
     return miss;
 }
 
